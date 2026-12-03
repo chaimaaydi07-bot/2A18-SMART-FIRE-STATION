@@ -11,13 +11,13 @@
 #include <QPair>
 #include <QVector>
 struct VehiculeRecord;
+class CarteVehicules;
 class QLineEdit;
 class QComboBox;
 class QSpinBox;
 class QDateEdit;
 class QLabel;
 class QTableWidget;
-class QVBoxLayout;
 class QWidget;
 class vehicules : public QMainWindow {
     Q_OBJECT
@@ -35,7 +35,10 @@ private:
     void creerChampsFormulaire();
     QWidget *creerEntete();
     QWidget *creerListeVehicules();
-    QWidget *creerNotifications();
+    QWidget *creerCarteLocalisation();
+    void majLocalisationsCarte();
+    CarteVehicules *carteLocalisation = nullptr;
+    QLabel *resumeLocalisations = nullptr;
 
     // Actions et donnees : vehicules.cpp.
     bool chargerDepuisBase();
@@ -48,13 +51,11 @@ private:
     // Affichage du tableau et des fenetres : vehicules_view.cpp.
     void ajouterLigne(const VehiculeRecord &vehicule);
     void colorierLignes();
-    void afficherAlertes(bool afficherSiVide);
     void majCartes();
     void afficherMaintenancePredictive();
     void ouvrirFormulaireVehicule(bool edition, int ligne = -1);
     void afficherDetailsVehicule(int ligne);
     void afficherMaintenances();
-    void majTableauxDashboard();
 
     // Champs du formulaire.
     QLineEdit *champMatricule = nullptr;
@@ -77,8 +78,5 @@ private:
     QComboBox *choixTri = nullptr;
     QComboBox *filtreType = nullptr;
     QTableWidget *tableauVehicules = nullptr;
-
-    // Zone des notifications.
-    QVBoxLayout *alertesRecentesLayout = nullptr;
 };
 #endif
