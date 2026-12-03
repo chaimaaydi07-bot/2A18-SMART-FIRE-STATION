@@ -1,5 +1,6 @@
 #include "pageconnexion.h"
 #include "logoanime.h"
+#include "smsgateway.h"   // savoir si les SMS partent réellement
 
 #include <QRegularExpressionValidator>
 #include <QCheckBox>
@@ -426,17 +427,23 @@ void PageConnexion::motDePasseOublie()
     }
     const Compte c = *compte;   // copie : la liste peut changer pendant la saisie
 
-    // 2) Envoi du code par SMS (mode simulation : le code est aussi affiché)
+    // 2) Envoi du code par SMS (réel si sms_config.ini est configuré,
+    //    sinon mode simulation : le code est alors aussi affiché)
     const QString code = QString::number(QRandomGenerator::global()->bounded(100000, 1000000));
     const QDateTime expiration = QDateTime::currentDateTime().addSecs(VALIDITE_CODE_S);
     emit smsDemande(c.tel, QString("USPC - Votre code de réinitialisation est %1 "
                                    "(valable 5 minutes).").arg(code), c.nom);
     QString numero = c.tel;
     numero.remove(' ');
+    const bool smsReel = SmsGateway().estConfigure();
     QMessageBox::information(this, "Code envoyé",
-                             QString("Un code à 6 chiffres a été envoyé par SMS au numéro se terminant par %1.\n\n"
-                                     "Mode simulation — SMS reçu : « Votre code de réinitialisation est %2 ».")
-                                 .arg(numero.right(3), code));
+                             smsReel
+                                 ? QString("Un code à 6 chiffres a été envoyé par SMS au numéro se terminant par %1.\n\n"
+                                           "Saisissez-le dans la fenêtre suivante (valable 5 minutes).")
+                                       .arg(numero.right(3))
+                                 : QString("Un code à 6 chiffres a été envoyé par SMS au numéro se terminant par %1.\n\n"
+                                           "Mode simulation — SMS reçu : « Votre code de réinitialisation est %2 ».")
+                                       .arg(numero.right(3), code));
 
     // 3) Saisie du code et du nouveau mot de passe
     QDialog dlg(this);
