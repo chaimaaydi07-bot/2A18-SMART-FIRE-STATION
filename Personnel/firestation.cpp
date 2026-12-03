@@ -20,6 +20,7 @@
 #include <QFrame>
 #include <QGraphicsOpacityEffect>
 #include <QGridLayout>
+#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
@@ -674,7 +675,8 @@ FireStation::FireStation(QWidget *parent) : QMainWindow(parent)
     auto *btnStats = new QPushButton("Statistiques");
     auto *btnForm = new QPushButton("Formations recommandées");
     auto *btnSms = new QPushButton("Journal SMS");
-    for (QPushButton *b : {btnStats, btnForm, btnSms, btnPdf}) {
+    auto *btnEntree = new QPushButton("Contrôle d'entrée (Arduino)");
+    for (QPushButton *b : {btnStats, btnForm, btnSms, btnPdf, btnEntree}) {
         b->setObjectName("secondaire");
         b->setCursor(Qt::PointingHandCursor);
         bar->addWidget(b, 0, Qt::AlignBottom);
@@ -719,6 +721,7 @@ FireStation::FireStation(QWidget *parent) : QMainWindow(parent)
     connect(btnStats, &QPushButton::clicked, this, &FireStation::afficherStats);
     connect(btnForm,  &QPushButton::clicked, this, &FireStation::afficherFormations);
     connect(btnSms,   &QPushButton::clicked, this, &FireStation::afficherJournalSms);
+    connect(btnEntree, &QPushButton::clicked, this, &FireStation::ouvrirControleEntree);
     connect(navPersonnel, &QPushButton::clicked, this, [this] { allerPage(0); });
     connect(cbTri, &QComboBox::currentTextChanged, this, [this] { rafraichir(); });
 
@@ -2207,6 +2210,155 @@ void FireStation::afficherJournalSms()
     dlg.exec();
 }
 //fonction d'envoi SMS pour authentifications
+
+// ============================================================================
+//  Scénario Arduino (demi-scénario Personnel) : contrôle d'entrée du personnel
+//
+//  Arduino -> Qt : "BADGE:<numéro>"  (l'agent passe sa carte RFID à l'entrée)
+//  Qt      -> Arduino : "OUVRIR" ou "REFUS"  (la porte d'entrée s'ouvre ou non)
+//
+//  Ma partie : identifier l'agent dans la table AGENT, refuser une carte inconnue
+//  ou un agent en congé, et enregistrer sa prise de service
+//  (« En repos » -> « Disponible »).
+// ============================================================================
+bool FireStation::traiterBadge(const QString &badge, QString &message)
+{
+    Agent agent;
+    if (!agent.chargerParBadge(badge)) {
+        message = agent.derniereErreur().isEmpty()
+        ? QString("Carte %1 inconnue : entrée refusée.").arg(badge)
+        : "Erreur de la base : " + agent.derniereErreur();
+        return false;
+    }
+    const QString nomComplet = agent.getPrenom() + " " + agent.getNom()
+                               + " (" + agent.getPoste() + ")";
+    if (agent.getDisponibilite() == "En congé") {
+        message = nomComplet + " est en congé : entrée refusée.";
+        return false;
+    }
+    // Prise de service : un agent qui revient de repos redevient disponible
+    if (agent.getDisponibilite() == "En repos") {
+        if (!agent.changerDisponibilite(agent.getId(), "Disponible")) {
+            message = "Erreur de la base : " + agent.derniereErreur();
+            return false;
+        }
+        message = nomComplet + " : entrée autorisée, prise de service (« En repos » → « Disponible »).";
+        chargerDonnees();      // le tableau des agents affiche la nouvelle disponibilité
+        rafraichir();
+        return true;
+    }
+    message = nomComplet + " : entrée autorisée.";
+    return true;
+}
+
+void FireStation::ouvrirControleEntree()
+{
+    QDialog dlg(this);
+    dlg.setWindowTitle("Contrôle d'entrée du personnel — carte RFID (Arduino)");
+    dlg.resize(760, 480);
+    auto *l = new QVBoxLayout(&dlg);
+    l->addWidget(etiquette("L'agent passe sa carte à l'entrée de la caserne : l'application le cherche "
+                           "dans AGENT, refuse une carte inconnue ou un agent en congé, puis ordonne "
+                           "à l'Arduino d'ouvrir la porte.", "sous"));
+
+    // 1) Connexion à la carte Arduino
+    auto *ligneCnx = new QHBoxLayout;
+    auto *cbPort = new QComboBox;
+    cbPort->addItems(Arduino::ports_disponibles());
+    auto *btnCnx = new QPushButton(m_arduinoEntree.getserial()->isOpen() ? "Déconnecter" : "Connecter");
+    auto *lblEtat = new QLabel(m_arduinoEntree.getserial()->isOpen()
+                                   ? "Arduino connecté sur " + m_arduinoEntree.getserial()->portName()
+                                   : "Arduino : non connecté");
+    ligneCnx->addWidget(new QLabel("Port :"));
+    ligneCnx->addWidget(cbPort);
+    ligneCnx->addWidget(btnCnx);
+    ligneCnx->addWidget(lblEtat, 1);
+    l->addLayout(ligneCnx);
+
+    // 2) Test sans lecteur : saisir le numéro d'une carte
+    auto *ligneSim = new QHBoxLayout;
+    auto *edBadge = new QLineEdit;
+    edBadge->setPlaceholderText("Numéro de carte (ex. A1B2C3D4)");
+    edBadge->setValidator(new QRegularExpressionValidator(QRegularExpression("[0-9A-Fa-f]{0,20}"), edBadge));
+    auto *btnSim = new QPushButton("Simuler le passage de la carte");
+    ligneSim->addWidget(edBadge, 1);
+    ligneSim->addWidget(btnSim);
+    l->addLayout(ligneSim);
+
+    // Activité 2 de l'atelier, intégrée : commander une lampe depuis l'application
+    // (Qt -> Arduino : "1" allumer, "0" éteindre, "2" plus fort, "3" moins fort ;
+    //  Arduino -> Qt : "LED:1" ou "LED:0" = nouvel état de la lampe)
+    auto *boxLampe = new QGroupBox("Test de la liaison — activité 2 de l'atelier (lampe)");
+    auto *ligneLampe = new QHBoxLayout(boxLampe);
+    auto *lblLampe = new QLabel("Lampe : ?");
+    const QList<QPair<QString, QByteArray>> commandes = {
+                                                          {"ON", "1"}, {"OFF", "0"}, {"+", "2"}, {"−", "3"}};
+    for (const auto &cmd : commandes) {
+        auto *b = new QPushButton(cmd.first);
+        b->setFixedWidth(56);
+        ligneLampe->addWidget(b);
+        const QByteArray code = cmd.second;
+        connect(b, &QPushButton::clicked, &dlg, [this, code, lblEtat] {
+            if (!m_arduinoEntree.write_to_arduino(code))
+                lblEtat->setText("Connectez d'abord la carte Arduino.");
+        });
+    }
+    ligneLampe->addWidget(lblLampe, 1);
+    l->addWidget(boxLampe);
+
+    // 3) Historique des passages
+    auto *journal = new QListWidget;
+    journal->setWordWrap(true);
+    journal->setAlternatingRowColors(true);
+    journal->addItems(m_journalEntree);
+    l->addWidget(journal, 1);
+
+    // Traitement d'une carte : base de données puis réponse à l'Arduino
+    auto traiter = [this, journal](const QString &badge) {
+        QString message;
+        const bool ok = traiterBadge(badge, message);
+        if (m_arduinoEntree.getserial()->isOpen())
+            m_arduinoEntree.write_to_arduino(ok ? "OUVRIR" : "REFUS");
+        const QString entree = QDateTime::currentDateTime().toString("dd/MM/yyyy HH:mm:ss")
+                               + (ok ? "  ✔ " : "  ✖ ") + message;
+        m_journalEntree.prepend(entree);
+        journal->insertItem(0, entree);
+        journal->item(0)->setForeground(ok ? QColor("#2e7d32") : QColor("#c62828"));
+    };
+
+    connect(btnCnx, &QPushButton::clicked, &dlg, [this, cbPort, btnCnx, lblEtat] {
+        if (m_arduinoEntree.getserial()->isOpen()) {
+            m_arduinoEntree.close_arduino();
+            btnCnx->setText("Connecter");
+            lblEtat->setText("Arduino : non connecté");
+        } else if (cbPort->currentText().isEmpty()) {
+            lblEtat->setText("Aucun port trouvé : branchez la carte Arduino.");
+        } else if (m_arduinoEntree.connect_arduino(cbPort->currentText())) {
+            btnCnx->setText("Déconnecter");
+            lblEtat->setText("Arduino connecté sur " + cbPort->currentText());
+        } else {
+            lblEtat->setText("Connexion impossible : " + m_arduinoEntree.getserial()->errorString());
+        }
+    });
+    connect(btnSim, &QPushButton::clicked, &dlg, [edBadge, traiter] {
+        if (edBadge->text().isEmpty()) return;
+        traiter(edBadge->text().toUpper());
+        edBadge->clear();
+    });
+    // Réception d'un message de l'Arduino : "BADGE:<numéro>"
+    connect(m_arduinoEntree.getserial(), &QSerialPort::readyRead, &dlg, [this, traiter, lblLampe] {
+        for (const QByteArray &msg : m_arduinoEntree.read_from_arduino())
+            if (msg.startsWith("BADGE:"))
+                traiter(QString::fromLatin1(msg.mid(6)).trimmed().toUpper());
+            else if (msg == "LED:1") lblLampe->setText("Lampe : ON");
+            else if (msg == "LED:0") lblLampe->setText("Lampe : OFF");
+    });
+
+    auto *bb = new QDialogButtonBox(QDialogButtonBox::Close);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    l->addWidget(bb);
+    dlg.exec();
+}
 // ============================================================================
 //  Innovation 2 : recommandation de certifications
 // ============================================================================

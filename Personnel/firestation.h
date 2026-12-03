@@ -10,7 +10,8 @@
 #include "pageconnexion.h"
 #include "incidents.h"
 #include "agent.h"
-#include "smsgateway.h"   // envoi réel des SMS (API Textbelt, clé API)
+#include "smsgateway.h"   // envoi réel des SMS (API TextBee, clé API)
+#include "arduino.h"      // classe Arduino (liaison série), dossier Incidents
 
 class QLineEdit;
 class QComboBox;
@@ -103,6 +104,7 @@ private slots:
     void exporterStatsPdf();
     void afficherFormations();
     void afficherJournalSms();
+    void ouvrirControleEntree();     // scénario Arduino : contrôle d'entrée du personnel (carte RFID)
 
 private:
     QWidget *creerSidebar();
@@ -198,4 +200,9 @@ private:
     QString       m_idConnecte;             // ID de l'agent connecté
     QString       m_roleConnecte;           // rôle de l'agent connecté
     void          majUtilisateurConnecte(); // met à jour le nom affiché dans le menu
+
+    // Scénario Arduino : contrôle d'entrée du personnel par carte RFID
+    Arduino       m_arduinoEntree;          // carte Arduino de l'entrée (port série)
+    QStringList   m_journalEntree;          // historique des entrées
+    bool          traiterBadge(const QString &badge, QString &message);
 };

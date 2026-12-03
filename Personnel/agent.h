@@ -68,6 +68,10 @@ public:
     bool modifier();                             // Étape 3 : MODIFIER
     bool modifierMotDePasse(QString id, QString motDePasse);   // mot de passe oublié
     bool supprimer(QString id);                  // Étape 4 : SUPPRIMER
+
+    // Scénario Arduino (contrôle d'entrée du personnel par carte RFID)
+    bool chargerParBadge(QString badge);         // trouve l'agent lié à une carte RFID
+    bool changerDisponibilite(QString id, QString disponibilite);   // ex. « En repos » -> « Disponible »
 };
 
 #endif // AGENT_H
