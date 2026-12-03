@@ -1,6 +1,14 @@
 #include "firestation.h"
+#include "formationswindow.h"
+#include "logoanime.h"
+#include "smart.h"
+#if __has_include("vehicules.h")   // module Véhicules présent dans cette branche ?
+#include "vehicules.h"
+#define AVEC_VEHICULES
+#endif
 
 #include <QApplication>
+#include <QSqlQueryModel>
 #include <QComboBox>
 #include <QDateEdit>
 #include <QDateTime>
@@ -24,10 +32,15 @@
 #include <QPageSize>
 #include <QPainter>
 #include <QPainterPath>
+#include <QRegion>
+#include <QEvent>
 #include <QPdfWriter>
+#include <QPointer>
+#include <QProgressBar>
 #include <QPropertyAnimation>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QRegularExpressionValidator>
 #include <QScrollArea>
 #include <QSpinBox>
 #include <QStackedWidget>
@@ -40,6 +53,7 @@
 #include <QVBoxLayout>
 #include <QVariantAnimation>
 #include <algorithm>
+#include <functional>
 
 namespace {
 
@@ -65,6 +79,9 @@ const QStringList SPECIALITES = {"Sauvetage-déblaiement", "Recherche cynophile"
                                  "Risques chimiques (NRBC)", "Secourisme",
                                  "Lutte contre l'incendie"};
 const QStringList DISPOS = {"Disponible", "En intervention", "En formation", "En repos", "En congé"};
+// Critères différents pour la recherche et pour le tri
+const QStringList CRITERES_RECHERCHE = {"CIN", "Nom", "Téléphone", "Certification"};
+const QStringList CRITERES_TRI       = {"Disponibilité", "Grade", "Spécialité"};
 
 // Noms des certifications (identiques dans les fiches agents et le catalogue)
 const QString C_PSE1  = "PSE1 — Premiers secours";
@@ -82,13 +99,13 @@ const QString C_GOC   = "Gestion opérationnelle et commandement (GOC)";
 //  Droits d'accès : modules autorisés pour chaque rôle (= poste)
 //  Pour ajouter un module validé plus tard, il suffit de l'ajouter ici.
 // ----------------------------------------------------------------------------
-const QStringList MODULES = {"Incidents", "Véhicules", "Équipements", "Personnel"};
+const QStringList MODULES = {"Incidents", "Véhicules", "Équipements", "Personnel", "Formations"};
 const QMap<QString, QStringList> ACCES = {
-    {"Chef de caserne",             {"Incidents", "Véhicules", "Équipements", "Personnel"}},
+    {"Chef de caserne",             {"Incidents", "Véhicules", "Équipements", "Personnel", "Formations"}},
     {"Dispatcher",                  {"Incidents"}},
     {"Mécanicien",                  {"Véhicules"}},
     {"Responsable des équipements", {"Équipements"}},
-    {"Responsable RH",              {"Personnel"}},
+    {"Responsable RH",              {"Personnel", "Formations"}},
     };
 
 bool estOperationnel(const QString &poste) { return POSTES_OPERATIONNELS.contains(poste); }
@@ -106,21 +123,50 @@ QColor couleurDispo(const QString &d)
     if (d == "En intervention") return QColor("#c46a00");
     if (d == "En formation")    return QColor("#2f6fb3");
     if (d == "En repos")        return QColor("#8a8a8a");
-    return QColor("#b5b5b5");   // En congé
+    return QColor("#c62828");   // En congé (indisponible)
 }
 
 QColor fondDispo(const QString &d)
 {
-    if (d == "Disponible")      return QColor("#dff3e5");
+    if (d == "Disponible")      return QColor("#d7f4df");   // même vert que le module Incidents
     if (d == "En intervention") return QColor("#fdebd0");
     if (d == "En formation")    return QColor("#e3eefa");
-    return QColor("#eeeeee");
+    if (d == "En congé")        return QColor("#ffd8dc");   // même rouge que « Hors service » (Équipements)
+    return QColor("#eeeeee");   // En repos
+}
+
+// Couleur du texte de la case Disponibilité (mêmes couleurs que les modules Incidents et Équipements)
+QColor texteDispo(const QString &d)
+{
+    if (d == "Disponible")      return QColor("#176d37");
+    if (d == "En intervention") return QColor("#9d5500");
+    if (d == "En formation")    return QColor("#26598f");
+    if (d == "En congé")        return QColor("#9d1020");
+    return QColor("#6e6e6e");   // En repos
 }
 
 // ----------------------------------------------------------------------------
 //  Animations
 // ----------------------------------------------------------------------------
 // Apparition en fondu d'un widget (avec un délai optionnel pour les effets en cascade)
+// Coins arrondis d'un tableau : le widget est découpé selon un rectangle arrondi
+class CoinsArrondis : public QObject {
+public:
+    CoinsArrondis(QWidget *w, int rayon) : QObject(w), m_rayon(rayon) { w->installEventFilter(this); }
+protected:
+    bool eventFilter(QObject *o, QEvent *e) override {
+        if (e->type() == QEvent::Resize) {
+            auto *w = static_cast<QWidget *>(o);
+            QPainterPath chemin;
+            chemin.addRoundedRect(QRectF(w->rect()), m_rayon, m_rayon);
+            w->setMask(QRegion(chemin.toFillPolygon().toPolygon()));
+        }
+        return false;
+    }
+private:
+    int m_rayon;
+};
+
 void fondu(QWidget *w, int ms = 400, int delai = 0)
 {
     auto *eff = new QGraphicsOpacityEffect(w);
@@ -153,6 +199,143 @@ void animerProgression(QWidget *w, double *prog, int ms, int delai = 0)
     QTimer::singleShot(delai, a, [a] { a->start(QAbstractAnimation::DeleteWhenStopped); });
 }
 
+// Transition entre les pages : fondu enchaîné.
+// On photographie l'ancienne page, on affiche la nouvelle, puis la photo de
+// l'ancienne s'efface par-dessus. Dessiner une image avec une opacité est très
+// léger pour Qt : l'animation reste fluide (et sans rectangle noir).
+class CalqueFondu : public QWidget
+{
+public:
+    CalqueFondu(const QPixmap &image, QWidget *parent) : QWidget(parent), m_image(image)
+    {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setGeometry(parent->rect());
+    }
+    void setOpacite(qreal o) { m_opacite = o; update(); }
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setOpacity(m_opacite);
+        p.drawPixmap(rect(), m_image);
+    }
+private:
+    QPixmap m_image;
+    qreal   m_opacite = 1.0;
+};
+
+void changerPageEnFondu(QStackedWidget *pages, const std::function<void()> &changer, int ms = 260)
+{
+    QWidget *avant = pages->currentWidget();
+    if (!avant || !pages->isVisible()) { changer(); return; }
+    const QPixmap photo = avant->grab();
+    changer();
+    if (pages->currentWidget() == avant) return;      // même page : pas de transition
+    auto *calque = new CalqueFondu(photo, pages);
+    calque->show();
+    calque->raise();
+    auto *a = new QVariantAnimation(calque);
+    a->setDuration(ms);
+    a->setStartValue(1.0);
+    a->setEndValue(0.0);
+    a->setEasingCurve(QEasingCurve::InOutQuad);
+    QObject::connect(a, &QVariantAnimation::valueChanged, calque,
+                     [calque](const QVariant &v) { calque->setOpacite(v.toDouble()); });
+    QObject::connect(a, &QVariantAnimation::finished, calque, &QObject::deleteLater);
+    a->start(QAbstractAnimation::DeleteWhenStopped);
+}
+
+// Confirmation visuelle : la ligne de l'agent ajouté ou modifié s'allume en
+// orange clair, puis revient doucement à sa couleur normale.
+// Icônes des actions du tableau, dessinées en vectoriel (nettes sur tous les écrans)
+QIcon iconeAction(const QString &type, const QColor &couleur)
+{
+    QPixmap pm(40, 40);
+    pm.setDevicePixelRatio(2.0);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing);
+    QPen pen(couleur, 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    p.setPen(pen);
+    p.setBrush(Qt::NoBrush);
+    if (type == "voir") {                       // œil
+        QPainterPath oeil;
+        oeil.moveTo(2, 10);
+        oeil.quadTo(10, 2, 18, 10);
+        oeil.quadTo(10, 18, 2, 10);
+        p.drawPath(oeil);
+        p.setBrush(couleur);
+        p.drawEllipse(QPointF(10, 10), 2.6, 2.6);
+    } else if (type == "modifier") {            // crayon
+        p.save();
+        p.translate(10, 10);
+        p.rotate(-45);
+        p.drawRect(QRectF(-6.5, -2.4, 11, 4.8));
+        QPainterPath pointe;
+        pointe.moveTo(4.5, -2.4);
+        pointe.lineTo(8.5, 0);
+        pointe.lineTo(4.5, 2.4);
+        p.drawPath(pointe);
+        p.restore();
+        p.drawLine(QPointF(3, 17.5), QPointF(17, 17.5));
+    } else {                                    // corbeille
+        p.drawLine(QPointF(3.5, 5), QPointF(16.5, 5));
+        p.drawLine(QPointF(8, 5), QPointF(8.5, 2.8));
+        p.drawLine(QPointF(8.5, 2.8), QPointF(11.5, 2.8));
+        p.drawLine(QPointF(11.5, 2.8), QPointF(12, 5));
+        QPainterPath bac;
+        bac.moveTo(5, 5);
+        bac.lineTo(6, 17.5);
+        bac.lineTo(14, 17.5);
+        bac.lineTo(15, 5);
+        p.drawPath(bac);
+        p.drawLine(QPointF(8.5, 8), QPointF(8.8, 14.5));
+        p.drawLine(QPointF(11.5, 8), QPointF(11.2, 14.5));
+    }
+    return QIcon(pm);
+}
+
+void surlignerLigne(QTableWidget *t, const QString &id)
+{
+    int ligne = -1;
+    for (int r = 0; r < t->rowCount(); ++r)
+        if (t->item(r, 0) && t->item(r, 0)->text() == id) { ligne = r; break; }
+    if (ligne < 0) return;
+    t->scrollToItem(t->item(ligne, 0));
+
+    const int nbCol = t->columnCount() - 1;   // colonnes texte (la dernière contient les icônes)
+    QList<QColor> origine;
+    for (int c = 0; c < nbCol; ++c) {
+        const QBrush b = t->item(ligne, c)->background();
+        origine << (b.style() == Qt::NoBrush ? t->palette().base().color() : b.color());
+    }
+    const QColor surbrillance("#fde7b0");
+
+    QPointer<QTableWidget> tp(t);
+    auto *a = new QVariantAnimation(t);
+    a->setDuration(1600);
+    a->setStartValue(0.0);
+    a->setEndValue(1.0);
+    a->setEasingCurve(QEasingCurve::InQuad);
+    auto appliquer = [tp, ligne, id, origine, surbrillance, nbCol](double v, bool fin) {
+        if (!tp || ligne >= tp->rowCount() || !tp->item(ligne, 0)
+            || tp->item(ligne, 0)->text() != id) return;   // le tableau a changé entre-temps
+        for (int c = 0; c < nbCol; ++c) {
+            const QColor o = origine[c];
+            const QColor m(int(surbrillance.red()   + (o.red()   - surbrillance.red())   * v),
+                           int(surbrillance.green() + (o.green() - surbrillance.green()) * v),
+                           int(surbrillance.blue()  + (o.blue()  - surbrillance.blue())  * v));
+            if (fin && c < 5) tp->item(ligne, c)->setBackground(QBrush());   // fond d'origine
+            else              tp->item(ligne, c)->setBackground(fin ? o : m);
+        }
+    };
+    QObject::connect(a, &QVariantAnimation::valueChanged, t,
+                     [appliquer](const QVariant &v) { appliquer(v.toDouble(), false); });
+    QObject::connect(a, &QVariantAnimation::finished, t, [appliquer] { appliquer(1.0, true); });
+    appliquer(0.0, false);
+    QTimer::singleShot(250, a, [a] { a->start(QAbstractAnimation::DeleteWhenStopped); });
+}
+
 // ----------------------------------------------------------------------------
 //  Graphiques
 // ----------------------------------------------------------------------------
@@ -166,7 +349,7 @@ struct Seg {
 class BarChart : public QWidget
 {
 public:
-    explicit BarChart(const QList<Agent> &agents, QWidget *parent = nullptr)
+    explicit BarChart(const QList<FicheAgent> &agents, QWidget *parent = nullptr)
         : QWidget(parent), m_agents(agents)
     {
         setMinimumHeight(250);
@@ -183,7 +366,7 @@ protected:
         if (n == 0) { p.drawText(rect(), Qt::AlignCenter, "Aucun agent"); return; }
 
         int max = 1;
-        for (const Agent &a : m_agents) max = std::max(max, a.mois);
+        for (const FicheAgent &a : m_agents) max = std::max(max, a.mois);
 
         const int top = 26, bottom = 30;
         const int baseY = height() - bottom;
@@ -194,7 +377,7 @@ protected:
         const double ps = base.pointSizeF() > 0 ? base.pointSizeF() : 9.0;
 
         for (int i = 0; i < n; ++i) {
-            const Agent &a = m_agents[i];
+            const FicheAgent &a = m_agents[i];
             const int h = std::max(2, int(hMax * a.mois / max * m_prog));
             const int x = int(slot * i + (slot - barW) / 2.0);
 
@@ -223,7 +406,7 @@ protected:
     }
 
 private:
-    QList<Agent> m_agents;
+    QList<FicheAgent> m_agents;
     double m_prog = 0.0;
 };
 
@@ -344,18 +527,20 @@ QVBoxLayout *enTetePage(const QString &page, const QString &titre, const QString
 
 const char *STYLE = R"(
 QWidget { color: #222; }
+QComboBox QFrame { background: white; }
 QComboBox QAbstractItemView { background: white; color: #222;
-    selection-background-color: #f2a10c; selection-color: #222; }
+    selection-background-color: #ffe5e7; selection-color: #64131d; }
 QTableWidget { color: #222; }
 QCalendarWidget QWidget { color: #222; background: white; }
 QMainWindow, #main { background: #f4f2ef; }
 #statsRoot { background: #f4f2ef; }
-#sidebar { background: #b3211c; }
-#sidebar QPushButton { color: white; background: transparent; border: none;
-    text-align: left; padding: 10px 22px; font-size: 14px; border-left: 4px solid transparent; }
-#sidebar QPushButton:hover { background: rgba(255,255,255,0.12); }
-#sidebar QPushButton:checked { background: rgba(255,255,255,0.22); font-weight: bold;
-    border-left: 4px solid #f2a10c; }
+#sidebar { background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+    stop:0 #27050c, stop:0.32 #59101a, stop:0.68 #a71928, stop:1 #d53d39); }
+#sidebar QPushButton { color: white; background: transparent; border: 1px solid transparent;
+    border-radius: 10px; text-align: left; padding: 10px 16px; margin: 0 12px; font-size: 14px; }
+#sidebar QPushButton:hover { background: rgba(255,255,255,0.14); border: 1px solid #cf7780; }
+#sidebar QPushButton:checked { background: white; color: #981a27; font-weight: bold;
+    border: 2px solid #f1bec4; }
 #sidebar QLabel#acteur { color: rgba(255,255,255,0.85); font-size: 12px; padding: 0 22px; }
 #sidebar QPushButton#deco { color: white; border: 1px solid rgba(255,255,255,0.6); border-radius: 6px;
     margin: 10px 22px 0 22px; padding: 7px; text-align: center; font-size: 13px; }
@@ -367,10 +552,23 @@ QMainWindow, #main { background: #f4f2ef; }
 #card { background: white; border: 1px solid #e4e0da; border-radius: 10px; }
 #card QLabel { background: transparent; }
 #h3 { font-size: 16px; font-weight: bold; }
-QLabel[champ="true"] { color: #777; font-size: 12px; }
-QLineEdit, QComboBox, QDateEdit { background: #faf9f7; border: 1px solid #e4e0da;
-    border-radius: 6px; padding: 6px 8px; min-height: 20px; }
-QLineEdit:focus, QComboBox:focus, QDateEdit:focus { border: 1px solid #f2a10c; background: white; }
+QLabel[champ="true"] { color: #302934; font-size: 12px; font-weight: 700; }
+QLineEdit, QComboBox, QDateEdit { background: #fbfbfc; color: #302934; border: 2px solid #dfe2e7;
+    border-radius: 9px; padding: 5px 8px; min-height: 20px; }
+QLineEdit:focus, QComboBox:focus, QDateEdit:focus { border: 2px solid #bd1e2c; background: white; }
+#titreForm { color: #981a27; font-size: 20px; font-weight: 800; }
+#sousForm { color: #777984; font-size: 12px; }
+QPushButton#primaire, QPushButton#contourForm, QPushButton#reinit {
+    border-radius: 10px; padding: 9px 14px; font-weight: 700; }
+QPushButton#primaire { color: white; background: #b51c2a; border: 2px solid #8f1420; }
+QPushButton#primaire:hover { background: #cf2635; }
+QPushButton#primaire:disabled { background: #e3a9af; border: 2px solid #d9959c; color: white; }
+QPushButton#contourForm { color: #a61725; background: white; border: 2px solid #c94d59; }
+QPushButton#contourForm:hover { background: #fff1f2; }
+QPushButton#contourForm:disabled { color: #c9a3a7; border: 2px solid #ead0d3; }
+QPushButton#reinit { color: #981a27; background: #fff0f1; border: 2px solid #e0a3aa; }
+QPushButton#reinit:hover { background: #f9dce0; }
+QHeaderView { background: #5b1722; border: none; }
 QComboBox:disabled { color: #aaa; }
 #certRow { background: #faf9f7; border: 1px solid #e4e0da; border-radius: 8px; }
 #certRow QLabel { background: transparent; }
@@ -386,20 +584,49 @@ QPushButton#rouge  { background: #b3211c; border: none; font-weight: bold; color
 QPushButton#rouge:hover { background: #d02a24; }
 QPushButton#rouge:disabled { background: #d9a09d; }
 QPushButton#retour { color: #b3211c; font-weight: bold; border: 1px solid #e8b4b1; }
+QPushButton#secondaire { background: white; color: #b3211c; font-weight: bold;
+    border: 1px solid #e8b4b1; border-radius: 6px; padding: 8px 14px; }
+QPushButton#secondaire:hover { background: #fbe4e2; }
+QPushButton#contour { background: white; color: #b3211c; font-weight: bold;
+    border: 1px solid #e8b4b1; border-radius: 6px; padding: 6px 14px; }
+QPushButton#contour:hover { background: #b3211c; color: white; border: 1px solid #b3211c; }
+QPushButton#lienAjout { background: transparent; border: none; color: #b3211c;
+    font-weight: bold; padding: 2px 0; text-align: right; }
+QPushButton#lienAjout:hover { color: #7a1512; text-decoration: underline; }
+QToolButton#danger { color: #b3211c; }
+QToolButton#danger:hover { background: #fbe4e2; border: 1px solid #b3211c; }
+#zoneCerts { background: transparent; border: 1px dashed #e0d6d3; border-radius: 8px; }
+QStatusBar { background: white; color: #6b645d; border-top: 1px solid #e8e2dc; }
 QPushButton#retour:hover { background: #fbe4e2; }
 QToolButton { background: white; border: 1px solid #e4e0da; border-radius: 6px; padding: 4px 8px; }
 QToolButton:hover { background: #fdf3e1; border: 1px solid #f2a10c; }
-QTableWidget { background: white; border: none; gridline-color: transparent; }
-QTableWidget::item:hover { background: #fdf6ea; }
-QTableWidget::item:selected { background: #fde9c4; color: #222; }
-QHeaderView::section { background: white; border: none; border-bottom: 1px solid #e4e0da;
-    color: #777; font-weight: bold; padding: 6px; }
-#alerte { background: #fbe4e2; border-radius: 8px; }
-#alerteInfo { background: #e3eefa; border-radius: 8px; }
+QTableWidget { background: white; alternate-background-color: #fbf7f8;
+    border: 1px solid #e4e6ea; border-radius: 10px; gridline-color: #eceef1;
+    selection-background-color: #ffe5e7; selection-color: #302934; }
+QTableWidget::item:hover { background: #fff1f2; }
+QHeaderView::section { color: white; background: #5b1722; border: none;
+    border-right: 1px solid #762834; padding: 12px 5px; font-size: 11px; font-weight: 700; }
+QToolButton#tableAction { color: #9e1724; background: #fff4f5; border: 1px solid #efc9cd;
+    border-radius: 7px; padding: 3px; }
+QToolButton#tableAction:hover { background: #f6d6da; }
+QToolButton#tableDelete { color: white; background: #8f1420; border: 1px solid #74101a;
+    border-radius: 7px; padding: 3px; }
+QToolButton#tableDelete:hover { background: #c1121f; }
+#alerte { background: #fff5f4; border: 2px solid #f2c7c2; border-radius: 14px; }
+#alerteInfo { background: #f3f8fd; border: 2px solid #c9dcf2; border-radius: 14px; }
 #alerte QLabel, #alerteInfo QLabel { background: transparent; }
-#alerte QLabel#pastille { background: #b3211c; color: white; border-radius: 12px; font-weight: bold; }
+#alerte QLabel#pastille { color: #f2a10c; font-size: 26px; }
 #alerteInfo QLabel#pastilleInfo { background: #2f6fb3; color: white; border-radius: 12px; font-weight: bold; }
+#alerte QPushButton { color: white; background: #b51c2a; border: 2px solid #8f1420;
+    border-radius: 10px; padding: 8px 14px; font-weight: 700; }
+#alerte QPushButton:hover { background: #cf2635; }
+#alerteInfo QPushButton { color: #1f4f8a; background: white; border: 2px solid #9dbde3;
+    border-radius: 10px; padding: 8px 14px; font-weight: 700; }
+#alerteInfo QPushButton:hover { background: #e8f1fb; }
 #erreur { color: #b3211c; font-size: 12px; }
+QLabel#erreurChamp { color: #c62828; font-size: 11px; font-weight: 600; padding: 0 2px; }
+QLineEdit[invalide="true"], QComboBox[invalide="true"], QDateEdit[invalide="true"] {
+    border: 2px solid #c62828; background: #fff5f5; }
 #badgeUrgent { background: #fbe4e2; color: #b3211c; border-radius: 6px; padding: 2px 8px; font-weight: bold; }
 #badgeNormal { background: #fdebd0; color: #a86200; border-radius: 6px; padding: 2px 8px; font-weight: bold; }
 #badgeOk { background: #dff3e5; color: #1e7a3c; border-radius: 6px; padding: 2px 8px; font-weight: bold; }
@@ -434,30 +661,30 @@ FireStation::FireStation(QWidget *parent) : QMainWindow(parent)
     content->setContentsMargins(22, 20, 22, 20);
     content->setSpacing(10);
 
-    content->addWidget(etiquette("Gestion du personnel", "titre"));
-
+    // En-tête : titre + sous-titre à gauche, actions secondaires à droite
     auto *bar = new QHBoxLayout;
-    bar->addWidget(new QLabel("Trier par :"));
-    cbTri = new QComboBox;
-    cbTri->addItems({"Disponibilité", "Nom", "Grade"});
-    bar->addWidget(cbTri);
-    auto *btnPdf = new QPushButton("↓ Planning de garde (PDF)");
-    btnPdf->setObjectName("orange");
+    auto *blocTitre = new QVBoxLayout;
+    blocTitre->setSpacing(2);
+    blocTitre->addWidget(etiquette("Gestion du personnel", "titre"));
+    blocTitre->addWidget(etiquette("Effectif de l'unité, disponibilités, certifications et planning de garde", "sous"));
+    bar->addLayout(blocTitre, 1);
+    cbTri = new QComboBox;   // placé dans la barre du tableau (creerListe)
+    cbTri->addItems(CRITERES_TRI);
+    auto *btnPdf = new QPushButton("Planning de garde (PDF)");
     auto *btnStats = new QPushButton("Statistiques");
-    btnStats->setObjectName("orange");
     auto *btnForm = new QPushButton("Formations recommandées");
-    btnForm->setObjectName("orange");
     auto *btnSms = new QPushButton("Journal SMS");
-    for (QPushButton *b : {btnPdf, btnStats, btnForm, btnSms}) {
+    for (QPushButton *b : {btnStats, btnForm, btnSms, btnPdf}) {
+        b->setObjectName("secondaire");
         b->setCursor(Qt::PointingHandCursor);
-        bar->addWidget(b);
+        bar->addWidget(b, 0, Qt::AlignBottom);
     }
-    bar->addStretch();
     content->addLayout(bar);
+    content->addSpacing(6);
 
     auto *corps = new QHBoxLayout;
     corps->setSpacing(16);
-    corps->addWidget(creerFormulaire(), 0, Qt::AlignTop);
+    corps->addWidget(creerFormulaire(), 0);   // le formulaire occupe toute la hauteur
     corps->addWidget(creerListe(), 1);
     content->addLayout(corps, 1);
     pages->addWidget(page0);
@@ -480,9 +707,13 @@ FireStation::FireStation(QWidget *parent) : QMainWindow(parent)
     lblAVenir->setAlignment(Qt::AlignCenter);
     pages->addWidget(lblAVenir);
 
+    // Page 4 : module Incidents (coequipiere)
+    pageIncidents = creerModuleIncidents();
+    pages->addWidget(pageIncidents);
+
     root->addWidget(pages, 1);
     setCentralWidget(central);
-    statusBar()->showMessage("SMS : mode simulation (voir le Journal SMS)");
+    statusBar()->setSizeGripEnabled(false);
 
     connect(btnPdf,   &QPushButton::clicked, this, &FireStation::exporterPdf);
     connect(btnStats, &QPushButton::clicked, this, &FireStation::afficherStats);
@@ -492,6 +723,15 @@ FireStation::FireStation(QWidget *parent) : QMainWindow(parent)
     connect(cbTri, &QComboBox::currentTextChanged, this, [this] { rafraichir(); });
 
     reinitialiser();
+    // Résultat de chaque envoi réel de SMS, ajouté au Journal SMS
+    connect(&m_sms, &SmsGateway::termine, this,
+            [this](bool ok, const QString &numero, const QString &detail) {
+                const QString h = QDateTime::currentDateTime().toString("dd/MM/yyyy HH:mm");
+                m_journalSms.prepend(ok ? QString("[%1] ✔ SMS réellement envoyé à %2 (%3)").arg(h, numero, detail)
+                                        : QString("[%1] ✖ SMS non envoyé à %2 : %3").arg(h, numero, detail));
+                statusBar()->showMessage(ok ? "✔  SMS envoyé à " + numero
+                                            : "✖  SMS non envoyé : " + detail, 8000);
+            });
     verifierEcheancesSms();     // Innovation 1 : SMS automatiques au démarrage
     rafraichir();
 }
@@ -506,14 +746,8 @@ QWidget *FireStation::creerSidebar()
     l->setSpacing(0);
 
     // Logo animé (flamme + gyrophares en boucle)
-    auto *logo = new QLabel;
-    logo->setObjectName("logo");
+    auto *logo = new LogoAnime(":/logo_USPC.png", false, true);   // net, dessiné par Qt
     logo->setFixedSize(150, 150);
-    logo->setAlignment(Qt::AlignCenter);
-    auto *movie = new QMovie(":/logo_USPC_boucle.gif", QByteArray(), logo);
-    movie->setScaledSize(QSize(106, 106));   // reste à l'intérieur du cercle blanc
-    logo->setMovie(movie);
-    movie->start();
     l->addWidget(logo, 0, Qt::AlignHCenter);
     l->addSpacing(20);
 
@@ -525,6 +759,39 @@ QWidget *FireStation::creerSidebar()
         b->setChecked(t == "Personnel");
         b->setCursor(Qt::PointingHandCursor);
         if (t == "Personnel") navPersonnel = b;
+        else if (t == "Incidents")
+            connect(b, &QPushButton::clicked, this, [this] { allerPage(4); });
+#ifdef AVEC_VEHICULES
+        else if (t == "Véhicules")
+            connect(b, &QPushButton::clicked, this, [this] {
+                if (!pageVehicules) {                    // cree a la premiere ouverture
+                    pageVehicules = new vehicules;
+                    pageVehicules->setWindowFlags(Qt::Widget);
+                    pages->addWidget(pageVehicules);
+                }
+                pageVehicules->setUtilisateur(m_nomConnecte, m_roleConnecte);
+                changerPageEnFondu(pages, [this] { pages->setCurrentWidget(pageVehicules); });
+            });
+#endif
+        else if (t == "Formations")
+            connect(b, &QPushButton::clicked, this, [this] {
+                if (!pageFormations) {
+                    pageFormations = new FormationsWindow;
+                    pageFormations->setWindowFlags(Qt::Widget);
+                    pages->addWidget(pageFormations);
+                }
+                changerPageEnFondu(pages, [this] { pages->setCurrentWidget(pageFormations); });
+            });
+        else if (t == "Équipements")
+            connect(b, &QPushButton::clicked, this, [this] {
+                if (!pageEquipements) {                    // cree a la premiere ouverture
+                    pageEquipements = new smart;
+                    pageEquipements->setWindowFlags(Qt::Widget);
+                    pages->addWidget(pageEquipements);
+                }
+                pageEquipements->setUtilisateur(m_nomConnecte, m_roleConnecte);
+                changerPageEnFondu(pages, [this] { pages->setCurrentWidget(pageEquipements); });
+            });
         else connect(b, &QPushButton::clicked, this, [this, t] {
                 lblAVenir->setText(QString("Module %1\n\n(ajouté lors de l'intégration)").arg(t));
                 allerPage(3);
@@ -552,13 +819,40 @@ QWidget *FireStation::creerFormulaire()
     m_carteFormulaire = card;
     card->setObjectName("card");
     card->setFixedWidth(350);
-    auto *l = new QVBoxLayout(card);
+    auto *externe = new QVBoxLayout(card);
+    externe->setContentsMargins(0, 0, 0, 0);
+    externe->setSpacing(0);
+    // Le formulaire prend toute la hauteur de la page ; la barre de défilement
+    // n'apparaît que sur un très petit écran.
+    auto *defil = new QScrollArea;
+    defil->setWidgetResizable(true);
+    defil->setFrameShape(QFrame::NoFrame);
+    defil->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    defil->viewport()->setObjectName("vpForm");
+    auto *interieur = new QWidget;
+    interieur->setObjectName("formInterieur");
+    defil->viewport()->setStyleSheet("QWidget#vpForm, QWidget#formInterieur { background: transparent; }");
+    auto *l = new QVBoxLayout(interieur);
     l->setContentsMargins(16, 14, 16, 14);
     l->setSpacing(4);
+    defil->setWidget(interieur);
+    externe->addWidget(defil, 1);
+
+    // Message d'erreur sous un champ (caché tant qu'il n'y a pas d'erreur)
+    auto sousErreur = [this](QVBoxLayout *col, QWidget *champ) {
+        auto *e = new QLabel;
+        e->setObjectName("erreurChamp");
+        e->setWordWrap(true);
+        e->hide();
+        col->addWidget(e);
+        m_erreursChamps.insert(champ, e);
+    };
 
     lblFormTitle = new QLabel("＋ Nouvel agent");
-    lblFormTitle->setObjectName("h3");
+    lblFormTitle->setObjectName("titreForm");
     l->addWidget(lblFormTitle);
+    l->addWidget(etiquette("Saisir les informations de l'agent", "sousForm"));
+    l->addSpacing(6);
 
     auto champ = [&](const QString &t) {
         auto *lb = new QLabel(t);
@@ -570,6 +864,7 @@ QWidget *FireStation::creerFormulaire()
     cbPoste = new QComboBox;
     cbPoste->addItems(POSTES);
     l->addWidget(cbPoste);
+    sousErreur(l, cbPoste);
 
     auto *rNom = new QHBoxLayout;
     auto *cNom = new QVBoxLayout, *cPre = new QVBoxLayout;
@@ -578,8 +873,15 @@ QWidget *FireStation::creerFormulaire()
     auto *lP = new QLabel("Prénom"); lP->setProperty("champ", "true");
     cNom->addWidget(lN); cNom->addWidget(edNom);
     cPre->addWidget(lP); cPre->addWidget(edPrenom);
+    sousErreur(cNom, edNom);
+    sousErreur(cPre, edPrenom);
+    cNom->addStretch(); cPre->addStretch();
     rNom->addLayout(cNom); rNom->addLayout(cPre);
     l->addLayout(rNom);
+    // Contrôle de saisie : lettres seulement, 50 caractères au plus (VARCHAR2(50))
+    const QRegularExpression lettres("[A-Za-zÀ-ÖØ-öø-ÿ' -]{0,50}");
+    edNom->setValidator(new QRegularExpressionValidator(lettres, edNom));
+    edPrenom->setValidator(new QRegularExpressionValidator(lettres, edPrenom));
 
     auto *rGr = new QHBoxLayout;
     auto *cG = new QVBoxLayout, *cS = new QVBoxLayout;
@@ -596,54 +898,110 @@ QWidget *FireStation::creerFormulaire()
     rGr->addLayout(cG, 1); rGr->addLayout(cS, 1);
     l->addLayout(rGr);
 
-    champ("Téléphone (utilisé pour les SMS)");
+    // CIN et téléphone sur la même ligne (le formulaire reste visible en entier)
+    auto *rCin = new QHBoxLayout;
+    auto *cCin = new QVBoxLayout, *cTel = new QVBoxLayout;
+    edCin = new QLineEdit;
+    edCin->setPlaceholderText("8 chiffres (ex. 12345678)");
+    // Contrôle de saisie : uniquement des chiffres, 8 au plus
+    edCin->setValidator(new QRegularExpressionValidator(QRegularExpression("[0-9]{0,8}"), edCin));
     edTel = new QLineEdit;
     edTel->setPlaceholderText("+216 20 123 456");
-    l->addWidget(edTel);
+    // Contrôle de saisie : chiffres, « + » et espaces seulement
+    edTel->setValidator(new QRegularExpressionValidator(QRegularExpression("[+0-9 ]{0,16}"), edTel));
+    auto *lC = new QLabel("CIN");             lC->setProperty("champ", "true");
+    auto *lT = new QLabel("Téléphone (SMS)"); lT->setProperty("champ", "true");
+    cCin->addWidget(lC); cCin->addWidget(edCin);
+    cTel->addWidget(lT); cTel->addWidget(edTel);
+    sousErreur(cCin, edCin);
+    sousErreur(cTel, edTel);
+    cCin->addStretch(); cTel->addStretch();
+    rCin->addLayout(cCin, 1); rCin->addLayout(cTel, 1);
+    l->addLayout(rCin);
 
-    champ("Mot de passe (si l'agent utilise l'application)");
+    // Mot de passe : affiché seulement si le poste a accès à l'application (voir ACCES)
+    auto *lblMdp = new QLabel("Mot de passe de connexion");
+    lblMdp->setObjectName("lblMdp");
+    lblMdp->setProperty("champ", "true");
+    l->addWidget(lblMdp);
     edMdp = new QLineEdit;
     edMdp->setEchoMode(QLineEdit::Password);
     edMdp->setPlaceholderText("Laisser vide pour ne pas changer");
     l->addWidget(edMdp);
+    sousErreur(l, edMdp);
 
     champ("Disponibilité");
     cbDispo = new QComboBox;
     cbDispo->addItems(DISPOS);
     l->addWidget(cbDispo);
 
-    champ("Certifications (nom, date d'obtention, date d'échéance)");
+    // Titre de la zone + lien « Ajouter » sur la même ligne
+    auto *teteCerts = new QHBoxLayout;
+    auto *lblCerts = new QLabel("Certification");
+    lblCerts->setProperty("champ", "true");
+    teteCerts->addWidget(lblCerts);
+    teteCerts->addStretch();
+    auto *bAddC = new QPushButton("+ Ajouter une certification");
+    bAddC->setObjectName("lienAjout");
+    bAddC->setCursor(Qt::PointingHandCursor);
+    bAddC->hide();                 // une seule certification par agent (table AGENT)
+    teteCerts->addWidget(bAddC);
+    l->addLayout(teteCerts);
     auto *scroll = new QScrollArea;
+    scroll->setObjectName("zoneCerts");
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
-    scroll->setFixedHeight(180);
+    scroll->setFixedHeight(150);    // une seule certification (+ son message d'erreur)
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    scroll->viewport()->setStyleSheet("background: transparent;");
+    // Fond transparent pour la zone seulement (un style sans sélecteur s'appliquerait
+    // aussi aux listes déroulantes des certifications, qui deviendraient noires)
+    scroll->viewport()->setObjectName("vpCerts");
+    scroll->viewport()->setStyleSheet("QWidget#vpCerts, QWidget#boiteCerts { background: transparent; }");
     auto *box = new QWidget;
+    box->setObjectName("boiteCerts");
     certsLayout = new QVBoxLayout(box);
-    certsLayout->setContentsMargins(0, 0, 0, 0);
+    certsLayout->setContentsMargins(6, 6, 6, 6);
     certsLayout->setSpacing(6);
     certsLayout->addStretch();
     scroll->setWidget(box);
     l->addWidget(scroll);
 
-    auto *bAddC = new QPushButton("+ Ajouter une certification");
-    l->addWidget(bAddC);
+    auto *bas = new QVBoxLayout;               // message général + boutons, sous les champs
+    bas->setContentsMargins(0, 6, 0, 0);
+    bas->setSpacing(6);
+    l->addLayout(bas);
 
     lblErreur = new QLabel;
     lblErreur->setObjectName("erreur");
     lblErreur->setWordWrap(true);
-    l->addWidget(lblErreur);
+    bas->addWidget(lblErreur);
 
     auto *rb = new QHBoxLayout;
-    btnAjouter = new QPushButton("+ Ajouter");
-    btnAjouter->setObjectName("rouge");
-    btnModifier = new QPushButton("Modifier");
-    auto *btnReset = new QPushButton("Réinitialiser");
+    btnAjouter = new QPushButton("＋ Ajouter");
+    btnAjouter->setObjectName("primaire");
+    btnModifier = new QPushButton("✎ Modifier");
+    btnModifier->setObjectName("contourForm");
+    auto *btnReset = new QPushButton("↺ Réinitialiser");
+    btnReset->setObjectName("reinit");
+    for (QPushButton *b : {btnAjouter, btnModifier, btnReset}) b->setCursor(Qt::PointingHandCursor);
     rb->addWidget(btnAjouter); rb->addWidget(btnModifier); rb->addWidget(btnReset);
-    l->addLayout(rb);
+    bas->addLayout(rb);
+    l->addStretch();                           // l'espace libre reste sous les boutons
 
     connect(cbPoste, &QComboBox::currentTextChanged, this, [this] { onPosteChanged(); });
+
+    // Contrôle de saisie : message quand le validateur refuse un caractère
+    auto signaler = [this](QLineEdit *ed, const QString &message) {
+        // le message s'affiche sous le champ et disparaît dès qu'on corrige
+        connect(ed, &QLineEdit::inputRejected, this, [this, ed, message] { erreurChamp(ed, message); });
+        connect(ed, &QLineEdit::textEdited, this, [this, ed] { effacerErreurChamp(ed); });
+    };
+    signaler(edNom,    "Le nom ne doit contenir que des lettres (50 caractères au plus).");
+    signaler(edPrenom, "Le prénom ne doit contenir que des lettres (50 caractères au plus).");
+    signaler(edCin,    "Le CIN ne contient que des chiffres (8 au plus).");
+    signaler(edTel,    "Le téléphone ne contient que des chiffres, « + » et des espaces.");
+    connect(edMdp, &QLineEdit::textEdited, this, [this] { effacerErreurChamp(edMdp); });
+    connect(cbPoste, &QComboBox::currentTextChanged, this, [this] { effacerErreurChamp(cbPoste); });
     connect(bAddC, &QPushButton::clicked, this, [this] { ajouterCertLigne(); });
     connect(btnAjouter,  &QPushButton::clicked, this, &FireStation::ajouter);
     connect(btnModifier, &QPushButton::clicked, this, &FireStation::modifier);
@@ -666,27 +1024,40 @@ QWidget *FireStation::creerListe()
     l->addWidget(etiquette("☰ Liste du personnel", "h3"));
 
     auto *rf = new QHBoxLayout;
+    rf->addWidget(new QLabel("Rechercher par"));
+    cbCritere = new QComboBox;
+    cbCritere->addItems(CRITERES_RECHERCHE);
+    rf->addWidget(cbCritere);
     edRecherche = new QLineEdit;
-    edRecherche->setPlaceholderText("Rechercher par nom, grade, spécialité ou disponibilité…");
+    edRecherche->setPlaceholderText("Saisir le CIN…");
     cbFiltrePoste = new QComboBox;
     cbFiltrePoste->addItem("Tous les postes");
     cbFiltrePoste->addItems(POSTES);
     rf->addWidget(edRecherche, 1);
     rf->addWidget(cbFiltrePoste);
+    rf->addSpacing(8);
+    rf->addWidget(new QLabel("Trier par"));
+    rf->addWidget(cbTri);
     l->addLayout(rf);
 
-    tblAgents = new QTableWidget(0, 7);
-    tblAgents->setHorizontalHeaderLabels({"ID", "NOM", "POSTE", "GRADE", "SPÉCIALITÉ",
-                                          "DISPONIBILITÉ", "ACTION"});
+    // id_agent (clé primaire) n'est pas affiché : l'utilisateur identifie l'agent par son CIN
+    // Toutes les informations sont affichées, regroupées sur deux lignes par case
+    tblAgents = new QTableWidget(0, 6);
+    tblAgents->setHorizontalHeaderLabels({"CIN", "AGENT", "POSTE · GRADE · SPÉCIALITÉ",
+                                          "CERTIFICATION", "DISPONIBILITÉ", "ACTIONS"});
     tblAgents->verticalHeader()->hide();
-    tblAgents->setShowGrid(false);
+    tblAgents->setShowGrid(true);
+    new CoinsArrondis(tblAgents, 10);
+    tblAgents->setAlternatingRowColors(true);
+    tblAgents->horizontalHeader()->setDefaultAlignment(Qt::AlignCenter);
+    tblAgents->horizontalHeader()->setHighlightSections(false);
     tblAgents->setMouseTracking(true);
     tblAgents->setEditTriggers(QAbstractItemView::NoEditTriggers);
     tblAgents->setSelectionBehavior(QAbstractItemView::SelectRows);
+    tblAgents->setWordWrap(true);
     tblAgents->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-    tblAgents->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    tblAgents->horizontalHeader()->setSectionResizeMode(5, QHeaderView::ResizeToContents);
-    tblAgents->horizontalHeader()->setSectionResizeMode(6, QHeaderView::ResizeToContents);
+    for (int c : {0, 4, 5})   // colonnes courtes : largeur du contenu
+        tblAgents->horizontalHeader()->setSectionResizeMode(c, QHeaderView::ResizeToContents);
     l->addWidget(tblAgents, 1);
     lw->addWidget(card, 1);
 
@@ -698,13 +1069,22 @@ QWidget *FireStation::creerListe()
 
     connect(edRecherche, &QLineEdit::textChanged, this, [this] { rafraichir(); });
     connect(cbFiltrePoste, &QComboBox::currentTextChanged, this, [this] { rafraichir(); });
+    connect(cbCritere, &QComboBox::currentTextChanged, this, [this](const QString &c) {
+        edRecherche->setPlaceholderText(c == "CIN"       ? "Saisir le CIN…"
+                                        : c == "Nom"       ? "Saisir le nom…"
+                                        : c == "Téléphone" ? "Saisir le numéro de téléphone…"
+                                                           : "Saisir la certification (ex. PSE1)…");
+        rafraichir();
+    });
     return wrap;
 }
 
 void FireStation::allerPage(int index)
 {
-    pages->setCurrentIndex(index);
-    pages->currentWidget()->update();   // redessine immédiatement la nouvelle page
+    changerPageEnFondu(pages, [this, index] {   // fondu enchaîné entre les pages
+        pages->setCurrentIndex(index);
+        pages->currentWidget()->update();
+    });
 }
 
 // ============================================================================
@@ -734,15 +1114,15 @@ QWidget *FireStation::creerStatsWidget()
     // --- calculs à partir des données
     const int total = int(m_agents.size());
     int nDispo = 0, nInterv = 0, nIndispo = 0, nOp = 0;
-    for (const Agent &a : m_agents) {
+    for (const FicheAgent &a : m_agents) {
         if (a.dispo == "Disponible") ++nDispo;
         else if (a.dispo == "En intervention") ++nInterv;
         else ++nIndispo;
         if (estOperationnel(a.poste)) ++nOp;
     }
-    QList<Agent> tri = m_agents;
+    QList<FicheAgent> tri = m_agents;
     std::stable_sort(tri.begin(), tri.end(),
-                     [](const Agent &x, const Agent &y) { return x.mois > y.mois; });
+                     [](const FicheAgent &x, const FicheAgent &y) { return x.mois > y.mois; });
 
     // --- cartes de chiffres (compteurs animés, apparition en cascade)
     auto *kp = new QHBoxLayout;
@@ -765,7 +1145,7 @@ QWidget *FireStation::creerStatsWidget()
     QVBoxLayout *lc = nullptr;
     QFrame *cChart = nouvelleCarte(&lc);
     lc->addWidget(etiquette("Charge de travail par agent", "h3"));
-    lc->addWidget(etiquette("Nombre d'interventions — 30 derniers jours", "sous"));
+    lc->addWidget(etiquette("Nombre d'interventions enregistrées (table INTERVENTION)", "sous"));
     lc->addWidget(new BarChart(tri), 1);
     mid->addWidget(cChart, 11);
 
@@ -777,7 +1157,7 @@ QWidget *FireStation::creerStatsWidget()
                      {"Risques chimiques (NRBC)", 0, QColor("#6fa3e3")},
                      {"Secourisme", 0, QColor("#9fc2ee")},
                      {"Lutte contre l'incendie", 0, QColor("#cfe0f7")}};
-    for (const Agent &a : m_agents) {
+    for (const FicheAgent &a : m_agents) {
         if (!estOperationnel(a.poste)) continue;
         for (Seg &s : gr) if (s.label == a.grade)      ++s.n;
         for (Seg &s : sp) if (s.label == a.specialite) ++s.n;
@@ -802,7 +1182,7 @@ QWidget *FireStation::creerStatsWidget()
     QList<Seg> dvV;
     for (const QString &d : DISPOS) {
         int n = 0;
-        for (const Agent &a : m_agents) if (a.dispo == d) ++n;
+        for (const FicheAgent &a : m_agents) if (a.dispo == d) ++n;
         if (n > 0) dvV.append({d, n, couleurDispo(d)});
     }
     QVBoxLayout *ld = nullptr;
@@ -851,68 +1231,49 @@ void FireStation::exporterStatsPdf()
 }
 
 // ============================================================================
-//  Données de démonstration (à remplacer par votre base de données)
+//  Étape 1 : AFFICHER — les agents sont lus dans la table AGENT (Oracle)
 // ============================================================================
+void FireStation::chargerAgents()
+{
+    m_agents.clear();
+    QSqlQueryModel *model = m_agentTmp.afficher();      // requête SELECT dans la classe Agent
+    if (!m_agentTmp.derniereErreur().isEmpty())
+        erreurBase("Affichage", m_agentTmp.derniereErreur());
+    for (int r = 0; r < model->rowCount(); ++r) {
+        auto v = [&](int c) { return model->data(model->index(r, c)).toString(); };
+        FicheAgent a;
+        a.id = v(0); a.nom = v(1); a.prenom = v(2); a.poste = v(3); a.grade = v(4);
+        a.specialite = v(5); a.tel = v(6); a.dispo = v(7);
+        if (!v(8).isEmpty())
+            a.certs.append({v(8), QDate::fromString(v(9), "yyyy-MM-dd"),
+                            QDate::fromString(v(10), "yyyy-MM-dd")});
+        a.mdpHash = v(11);
+        a.mois = model->data(model->index(r, 12)).toInt();
+        a.cin = v(13);
+        m_agents.append(a);
+    }
+    delete model;
+}
+
+void FireStation::erreurBase(const QString &action, const QString &detail)
+{
+    QMessageBox::critical(this, "Base de données",
+                          QString("%1 impossible.\n\n%2").arg(action, detail));
+}
+
 void FireStation::chargerDonnees()
 {
-    const QDate t = QDate::currentDate();
-    auto ag = [&](QString id, QString nom, QString pre, QString poste, QString gr, QString sp,
-                  QString tel, QString dispo, QList<Certification> certs, int mois) {
-        Agent a;
-        a.id = id; a.nom = nom; a.prenom = pre; a.poste = poste; a.grade = gr;
-        a.specialite = sp; a.tel = tel; a.dispo = dispo; a.certs = certs; a.mois = mois;
-        m_agents.append(a);
-    };
-    ag("AGT-014", "Ben Ali", "Karim", "Pompier", "Sergent", "Sauvetage-déblaiement",
-       "+216 20 123 456", "Disponible",
-       {{C_PSE1, t.addDays(-165), t.addDays(200)}, {C_SD1, t.addDays(-300), t.addDays(65)}}, 14);
-    ag("AGT-015", "Trabelsi", "Sami", "Chef de caserne", "Capitaine", "Sauvetage-déblaiement",
-       "+216 22 555 010", "En intervention",
-       {{C_PSE1, t.addDays(-200), t.addDays(160)}, {C_SD1, t.addDays(-400), t.addDays(300)},
-        {C_SD2, t.addDays(-300), t.addDays(400)}, {C_GOC, t.addDays(-200), t.addDays(500)}}, 9);
-    ag("AGT-016", "Gharbi", "Amine", "Mécanicien", "Caporal", "",
-       "+216 98 765 432", "Disponible", {}, 16);
-    ag("AGT-017", "Jlassi", "Nour", "Secouriste", "Sergent", "Secourisme",
-       "+216 50 321 987", "En repos", {{C_PSE1, t.addDays(-353), t.addDays(12)}}, 6);
-    ag("AGT-018", "Mansouri", "Leila", "Responsable RH", "Lieutenant", "",
-       "+216 71 000 111", "Disponible", {}, 0);
-    ag("AGT-022", "Hammami", "Rim", "Administratif", "", "",
-       "+216 71 000 222", "Disponible", {}, 0);
-    ag("AGT-019", "Sassi", "Mohamed", "Maître-chien", "Caporal", "Recherche cynophile",
-       "+216 55 111 222", "Disponible",
-       {{C_PSE1, t.addDays(-100), t.addDays(250)}, {C_CYNO, t.addDays(-320), t.addDays(45)}}, 11);
-    ag("AGT-020", "Amri", "Hedi", "Pompier", "Lieutenant", "Risques chimiques (NRBC)",
-       "+216 52 333 444", "En formation",
-       {{C_PSE1, t.addDays(-150), t.addDays(200)}, {C_NRBC, t.addDays(-370), t.addDays(-5)}}, 4);
-    ag("AGT-021", "Ben Salah", "Walid", "Chauffeur", "Agent", "Lutte contre l'incendie",
-       "+216 53 555 666", "En congé", {}, 8);
-    ag("AGT-023", "Mejri", "Khaled", "Dispatcher", "Sergent", "",
-       "+216 58 444 777", "Disponible", {}, 0);
-    ag("AGT-024", "Ferchichi", "Sonia", "Responsable des équipements", "Adjudant", "",
-       "+216 97 222 888", "Disponible", {}, 0);
-    ag("AGT-025", "Dridi", "Youssef", "Pompier", "Adjudant", "Lutte contre l'incendie",
-       "+216 21 600 111", "Disponible",
-       {{C_PSE1, t.addDays(-90), t.addDays(275)}, {C_FDF, t.addDays(-120), t.addDays(245)}}, 12);
-    ag("AGT-026", "Khelifi", "Anis", "Chauffeur", "Caporal", "Sauvetage-déblaiement",
-       "+216 24 700 222", "Disponible",
-       {{C_PSE1, t.addDays(-60), t.addDays(305)}, {C_COND, t.addDays(-200), t.addDays(165)}}, 10);
-    ag("AGT-027", "Hamdi", "Ines", "Secouriste", "Agent", "Secourisme",
-       "+216 26 800 333", "Disponible",
-       {{C_PSE1, t.addDays(-30), t.addDays(335)}, {C_PSE2, t.addDays(-30), t.addDays(335)}}, 7);
-    ag("AGT-028", "Saidi", "Bilel", "Pompier", "Caporal", "Sauvetage-déblaiement",
-       "+216 29 900 444", "Disponible",
-       {{C_PSE1, t.addDays(-45), t.addDays(320)}, {C_SD1, t.addDays(-45), t.addDays(320)}}, 9);
+    chargerAgents();
+}
 
-    // Comptes de démonstration (mots de passe chiffrés, jamais stockés en clair)
-    const QMap<QString, QString> mdpDemo = {
-        {"AGT-018", "rh2026"},       // Responsable RH
-        {"AGT-015", "chef2026"},     // Chef de caserne
-        {"AGT-023", "disp2026"},     // Dispatcher
-        {"AGT-016", "meca2026"},     // Mécanicien
-        {"AGT-024", "equip2026"},    // Responsable des équipements
-    };
-    for (Agent &a : m_agents)
-        if (mdpDemo.contains(a.id)) a.mdpHash = PageConnexion::hacher(mdpDemo.value(a.id));
+// Fiche de l'interface → objet Agent (une certification par agent, comme dans la table)
+Agent FireStation::versAgent(const FicheAgent &f) const
+{
+    Certification c;                      // la certification la plus proche de l'échéance
+    for (const Certification &x : f.certs)
+        if (c.nom.isEmpty() || x.echeance < c.echeance) c = x;
+    return Agent(f.id, f.nom, f.prenom, f.poste, f.grade, f.specialite, f.tel, f.cin, f.dispo,
+                 c.nom, c.obtention, c.echeance, f.mdpHash);
 }
 
 // ============================================================================
@@ -921,9 +1282,9 @@ void FireStation::chargerDonnees()
 QList<Compte> FireStation::comptes() const
 {
     QList<Compte> liste;
-    for (const Agent &a : m_agents)
-        if (!a.mdpHash.isEmpty())
-            liste.append({a.id, a.nom + " " + a.prenom, a.poste, a.mdpHash, a.tel});
+    for (const FicheAgent &a : m_agents)
+        if (!a.mdpHash.isEmpty() && ACCES.contains(a.poste))   // compte actif seulement
+            liste.append({a.cin, a.nom + " " + a.prenom, a.poste, a.mdpHash, a.tel});   // identifiant = CIN
     return liste;
 }
 
@@ -932,15 +1293,18 @@ void FireStation::majUtilisateurConnecte()
     // Le nom est relu dans la liste des agents : s'il est modifié, le menu suit
     const int i = indexParId(m_idConnecte);
     if (i < 0) return;
-    const Agent &a = m_agents[i];
+    const FicheAgent &a = m_agents[i];
     lblActeur->setText(QString("Connecté :<br><b>%1</b><br>%2")
                            .arg((a.nom + " " + a.prenom).toHtmlEscaped(), m_roleConnecte));
 }
 
 void FireStation::appliquerRole(const QString &identifiant, const QString &nom, const QString &role)
 {
-    m_idConnecte = identifiant;
+    m_idConnecte.clear();                 // identifiant = CIN → id_agent interne
+    for (const FicheAgent &a : m_agents)
+        if (a.cin == identifiant) m_idConnecte = a.id;
     m_roleConnecte = role;
+    m_nomConnecte = nom;
     lblActeur->setText(QString("Connecté :<br><b>%1</b><br>%2").arg(nom.toHtmlEscaped(), role));
 
     // Menu : seuls les modules autorisés pour ce rôle sont visibles
@@ -992,14 +1356,6 @@ void FireStation::chargerSessions()
     s("SES-11", C_GOC,   ENPC,  60,  8);
 }
 
-QString FireStation::nouvelId() const
-{
-    int max = 0;
-    for (const Agent &a : m_agents)
-        max = std::max(max, a.id.mid(4).toInt());
-    return QString("AGT-%1").arg(max + 1, 3, 10, QChar('0'));
-}
-
 int FireStation::indexParId(const QString &id) const
 {
     for (int i = 0; i < m_agents.size(); ++i)
@@ -1015,6 +1371,21 @@ void FireStation::onPosteChanged()
     const QString poste = cbPoste->currentText();
     cbGrade->setEnabled(aUnGrade(poste));
     cbSpec->setEnabled(estOperationnel(poste));
+
+    // Seuls les postes qui ont des modules dans ACCES utilisent l'application
+    const bool acces = ACCES.contains(poste);
+    if (auto *lbl = findChild<QLabel *>("lblMdp")) {
+        lbl->setVisible(acces);
+        lbl->setText(acces ? QString("Mot de passe de connexion — accès : %1")
+                                 .arg(ACCES.value(poste).join(", "))
+                           : QString("Mot de passe de connexion"));
+    }
+    edMdp->setVisible(acces);
+    if (!acces) { edMdp->clear(); return; }
+    const int i = indexParId(m_editingId);
+    const bool aDejaUnCompte = i >= 0 && !m_agents[i].mdpHash.isEmpty();
+    edMdp->setPlaceholderText(aDejaUnCompte ? "Laisser vide pour garder le mot de passe actuel"
+                                            : "Obligatoire — au moins 6 caractères");
 }
 
 void FireStation::ajouterCertLigne(const Certification &c)
@@ -1036,6 +1407,7 @@ void FireStation::ajouterCertLigne(const Certification &c)
     nom->addItems(connues);
     nom->setCurrentText(c.nom);
     nom->lineEdit()->setPlaceholderText("Nom de la certification");
+    nom->lineEdit()->setMaxLength(80);   // VARCHAR2(80) dans la table AGENT
     g->addWidget(nom, 0, 0, 1, 3);
 
     auto *l1 = new QLabel("Obtention");
@@ -1063,28 +1435,80 @@ void FireStation::ajouterCertLigne(const Certification &c)
     g->setColumnStretch(0, 1);
     g->setColumnStretch(1, 1);
 
+    auto *err = new QLabel;                    // message d'erreur des dates
+    err->setObjectName("erreurChamp");
+    err->setWordWrap(true);
+    err->hide();
+    g->addWidget(err, 3, 0, 1, 3);
+    m_erreursChamps.insert(ech, err);
+
     connect(del, &QToolButton::clicked, this, [this, frame] { retirerCert(frame); });
 
     certsLayout->insertWidget(certsLayout->count() - 1, frame);
     fondu(frame, 300);
     CertRow r;
-    r.frame = frame; r.nom = nom->lineEdit(); r.obt = obt; r.ech = ech;
+    r.frame = frame; r.nom = nom->lineEdit(); r.obt = obt; r.ech = ech; r.err = err;
     m_certRows.append(r);
+    // Contrôle immédiat : l'échéance doit être après la date d'obtention
+    connect(obt, &QDateEdit::dateChanged, this, [this, r] { verifierDatesCert(r); });
+    connect(ech, &QDateEdit::dateChanged, this, [this, r] { verifierDatesCert(r); });
+}
+
+void FireStation::verifierDatesCert(const CertRow &r)
+{
+    if (r.ech->date() <= r.obt->date())
+        erreurChamp(r.ech, "L'échéance doit être après la date d'obtention.");
+    else
+        effacerErreurChamp(r.ech);
+}
+
+void FireStation::erreurChamp(QWidget *champ, const QString &message)
+{
+    QLabel *e = m_erreursChamps.value(champ);
+    if (e) { e->setText(message); e->show(); }
+    champ->setProperty("invalide", true);      // bordure rouge (voir le style)
+    champ->style()->unpolish(champ);
+    champ->style()->polish(champ);
+}
+
+void FireStation::effacerErreurChamp(QWidget *champ)
+{
+    if (QLabel *e = m_erreursChamps.value(champ)) { e->clear(); e->hide(); }
+    champ->setProperty("invalide", false);
+    champ->style()->unpolish(champ);
+    champ->style()->polish(champ);
+    // plus aucun champ en erreur : le message général disparaît aussi
+    bool reste = false;
+    for (QLabel *e : std::as_const(m_erreursChamps)) if (!e->isHidden()) { reste = true; break; }
+    if (!reste && lblErreur) lblErreur->clear();
+}
+
+void FireStation::effacerErreursChamps()
+{
+    const QList<QWidget *> champs = m_erreursChamps.keys();
+    for (QWidget *c : champs) effacerErreurChamp(c);
+    if (lblErreur) lblErreur->clear();
 }
 
 void FireStation::retirerCert(QFrame *frame)
 {
     for (int i = 0; i < m_certRows.size(); ++i) {
-        if (m_certRows[i].frame == frame) { m_certRows.removeAt(i); break; }
+        if (m_certRows[i].frame == frame) {
+            m_erreursChamps.remove(m_certRows[i].ech);
+            m_certRows.removeAt(i);
+            break;
+        }
     }
     certsLayout->removeWidget(frame);
     frame->hide();
     frame->deleteLater();
+    if (m_certRows.isEmpty()) ajouterCertLigne();   // garder une ligne de saisie vide
 }
 
 void FireStation::viderCerts()
 {
     for (const CertRow &r : m_certRows) {
+        m_erreursChamps.remove(r.ech);        // la ligne va être détruite
         certsLayout->removeWidget(r.frame);
         r.frame->hide();
         r.frame->deleteLater();
@@ -1092,80 +1516,127 @@ void FireStation::viderCerts()
     m_certRows.clear();
 }
 
-bool FireStation::lireFormulaire(Agent &a, QString &erreur)
+bool FireStation::lireFormulaire(FicheAgent &a, QString &erreur)
 {
+    effacerErreursChamps();
+    bool ok = true;
+    // Chaque erreur s'affiche sous son champ ; on vérifie tous les champs
+    // pour que l'utilisateur voie toutes les corrections à faire d'un coup.
+    auto faute = [&](QWidget *champ, const QString &message) {
+        erreurChamp(champ, message);
+        if (ok) champ->setFocus();                // curseur sur la première erreur
+        ok = false;
+    };
+
     a.nom    = edNom->text().trimmed();
     a.prenom = edPrenom->text().trimmed();
     a.poste  = cbPoste->currentText();
     a.grade      = aUnGrade(a.poste)       ? cbGrade->currentText() : QString();
     a.specialite = estOperationnel(a.poste) ? cbSpec->currentText()  : QString();
     a.tel        = edTel->text().trimmed();
+    a.cin        = edCin->text().trimmed();
     a.dispo      = cbDispo->currentText();
 
-    if (a.nom.isEmpty() || a.prenom.isEmpty()) { erreur = "Nom et prénom obligatoires."; return false; }
-    if (!QRegularExpression("^\\+?[0-9 ]{8,15}$").match(a.tel).hasMatch()) {
-        erreur = "Numéro de téléphone invalide (nécessaire pour les SMS)."; return false;
+    if (a.nom.isEmpty())    faute(edNom, "Le nom est obligatoire.");
+    if (a.prenom.isEmpty()) faute(edPrenom, "Le prénom est obligatoire.");
+
+    // Contrôle de saisie : CIN de 8 chiffres, unique
+    if (!QRegularExpression("^[0-9]{8}$").match(a.cin).hasMatch())
+        faute(edCin, "Le CIN doit avoir 8 chiffres.");
+    else if (m_agentTmp.cinExiste(a.cin, m_editingId))           // contrôle dans la classe Agent
+        faute(edCin, "CIN déjà utilisé.");
+
+    // Contrôle de saisie : numéro tunisien, 8 chiffres, avec ou sans +216.
+    // Il est toujours enregistré au même format : +216 XX XXX XXX
+    QString chiffres = a.tel;
+    chiffres.remove(' ');
+    if (chiffres.startsWith("+216")) chiffres = chiffres.mid(4);
+    else if (chiffres.startsWith("00216")) chiffres = chiffres.mid(5);
+    if (!QRegularExpression("^[0-9]{8}$").match(chiffres).hasMatch()) {
+        faute(edTel, "8 chiffres (ex. 20 123 456).");
+    } else {
+        a.tel = QString("+216 %1 %2 %3").arg(chiffres.left(2), chiffres.mid(2, 3), chiffres.mid(5, 3));
+        if (m_agentTmp.telephoneExiste(a.tel, m_editingId))     // contrôle dans la classe Agent
+            faute(edTel, "Numéro déjà utilisé.");
     }
+
+    // Contrôle de cohérence : une caserne n'a qu'un seul chef
+    if (a.poste == "Chef de caserne" && m_agentTmp.posteExiste(a.poste, m_editingId))
+        faute(cbPoste, "Il y a déjà un chef de caserne : une caserne n'a qu'un seul chef.");
+
     const QString mdp = edMdp->text();
-    if (!mdp.isEmpty() && mdp.size() < 6) {
-        erreur = "Le mot de passe doit contenir au moins 6 caractères."; return false;
+    if (ACCES.contains(a.poste) && mdp.isEmpty()) {
+        const int i = indexParId(m_editingId);
+        if (i < 0 || m_agents[i].mdpHash.isEmpty())
+            faute(edMdp, "Ce poste a accès à l'application : mot de passe obligatoire (6 caractères minimum).");
     }
+    if (!mdp.isEmpty() && mdp.size() < 6)
+        faute(edMdp, "Le mot de passe doit contenir au moins 6 caractères.");
     a.mdpHash = mdp.isEmpty() ? QString() : PageConnexion::hacher(mdp);   // jamais stocké en clair
 
     a.certs.clear();
     for (const CertRow &r : m_certRows) {
         Certification c;
         c.nom = r.nom->text().trimmed();
-        if (c.nom.isEmpty()) continue;          // ligne vide = pas de certification
         c.obtention = r.obt->date();
         c.echeance  = r.ech->date();
         if (c.echeance <= c.obtention) {
-            erreur = QString("« %1 » : l'échéance doit être postérieure à l'obtention.").arg(c.nom);
-            return false;
+            faute(r.ech, "L'échéance doit être après la date d'obtention.");
+            continue;
         }
+        if (c.nom.isEmpty()) continue;          // ligne vide = pas de certification
         a.certs.append(c);
     }
-    return true;
+
+    if (!ok) erreur = "Corrigez les champs signalés en rouge.";
+    return ok;
 }
 
 void FireStation::ajouter()
 {
-    Agent a; QString err;
+    FicheAgent a; QString err;
     if (!lireFormulaire(a, err)) { lblErreur->setText(err); return; }
-    a.id = nouvelId();
-    m_agents.append(a);
+    // a.id reste vide : id_agent est donné par la base (auto-incrément)
+    Agent agent = versAgent(a);                                     // Étape 2 : AJOUTER
+    if (!agent.ajouter()) { erreurBase("Ajout", agent.derniereErreur()); return; }
+    chargerAgents();                       // actualiser l'affichage après l'ajout
     reinitialiser();
     verifierEcheancesSms();
     rafraichir();
+    surlignerLigne(tblAgents, a.cin);  // confirmation visuelle (ligne retrouvée par son CIN)
 }
 
 void FireStation::modifier()
 {
     const int i = indexParId(m_editingId);
     if (i < 0) return;
-    Agent a; QString err;
+    FicheAgent a; QString err;
     if (!lireFormulaire(a, err)) { lblErreur->setText(err); return; }
-    Agent &old = m_agents[i];
-    old.nom = a.nom; old.prenom = a.prenom; old.poste = a.poste; old.grade = a.grade;
-    old.specialite = a.specialite; old.tel = a.tel; old.dispo = a.dispo; old.certs = a.certs;
-    if (!a.mdpHash.isEmpty()) old.mdpHash = a.mdpHash;   // mot de passe vide = inchangé
+    a.id = m_agents[i].id;
+    if (a.mdpHash.isEmpty()) a.mdpHash = m_agents[i].mdpHash;   // mot de passe vide = inchangé
+    if (!ACCES.contains(a.poste)) a.mdpHash.clear();            // poste sans accès : compte désactivé
+    Agent agent = versAgent(a);                                     // Étape 3 : MODIFIER
+    if (!agent.modifier()) { erreurBase("Modification", agent.derniereErreur()); return; }
+    const QString cinModifie = a.cin;
+    chargerAgents();                       // actualiser l'affichage après la modification
     reinitialiser();
     verifierEcheancesSms();
     rafraichir();
+    surlignerLigne(tblAgents, cinModifie);  // confirmation visuelle
 }
 
 void FireStation::reinitialiser()
 {
     m_editingId.clear();
     lblFormTitle->setText("＋ Nouvel agent");
-    edNom->clear(); edPrenom->clear(); edTel->clear(); edMdp->clear();
+    edNom->clear(); edPrenom->clear(); edTel->clear(); edCin->clear(); edMdp->clear();
     cbPoste->setCurrentIndex(0);
     cbGrade->setCurrentIndex(0);
     cbSpec->setCurrentIndex(0);
     cbDispo->setCurrentIndex(0);
     viderCerts();
     ajouterCertLigne();          // une ligne de saisie toujours visible
-    lblErreur->clear();
+    effacerErreursChamps();
     onPosteChanged();
     btnAjouter->setEnabled(true);
     btnModifier->setEnabled(false);
@@ -1175,10 +1646,10 @@ void FireStation::chargerDansFormulaire(const QString &id)
 {
     const int i = indexParId(id);
     if (i < 0) return;
-    const Agent &a = m_agents[i];
+    const FicheAgent &a = m_agents[i];
     m_editingId = id;
-    lblFormTitle->setText("✎ Modifier " + id);
-    edNom->setText(a.nom); edPrenom->setText(a.prenom); edTel->setText(a.tel);
+    lblFormTitle->setText("✎ Modifier " + a.nom + " " + a.prenom);
+    edNom->setText(a.nom); edPrenom->setText(a.prenom); edTel->setText(a.tel); edCin->setText(a.cin);
     cbPoste->setCurrentText(a.poste);
     onPosteChanged();
     if (!a.grade.isEmpty())      cbGrade->setCurrentText(a.grade);
@@ -1187,7 +1658,7 @@ void FireStation::chargerDansFormulaire(const QString &id)
     viderCerts();
     for (const Certification &c : a.certs) ajouterCertLigne(c);
     if (a.certs.isEmpty()) ajouterCertLigne();
-    lblErreur->clear();
+    effacerErreursChamps();
     btnAjouter->setEnabled(false);
     btnModifier->setEnabled(true);
 }
@@ -1196,40 +1667,214 @@ void FireStation::consulter(const QString &id)
 {
     const int i = indexParId(id);
     if (i < 0) return;
-    const Agent &a = m_agents[i];
-    QString certs;
-    for (const Certification &c : a.certs)
-        certs += QString("<li>%1 — obtenue le %2, échéance %3</li>")
-                     .arg(c.nom.toHtmlEscaped(), c.obtention.toString("dd/MM/yyyy"),
-                          c.echeance.toString("dd/MM/yyyy"));
-    if (certs.isEmpty()) certs = "<li>Aucune</li>";
+    const FicheAgent a = m_agents[i];
 
-    QString recos;
-    for (const Recommandation &r : recommandationsPour(a)) {
-        QString ou = "aucune session programmée";
+    QDialog dlg(this);
+    dlg.setWindowTitle("Fiche agent");
+    dlg.setObjectName("fiche");
+    dlg.setMinimumWidth(640);
+    dlg.setStyleSheet(R"(
+#fiche { background: #f4f2ef; }
+#ficheHaut { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #5b1722, stop:1 #b3211c);
+    border-radius: 14px; }
+#ficheHaut QLabel { color: white; background: transparent; }
+QLabel#avatar { background: white; color: #9e1724; border-radius: 30px;
+    font-size: 22px; font-weight: 800; }
+#carte { background: white; border: 1px solid #e8e2dc; border-radius: 12px; }
+#carte QLabel { background: transparent; }
+QLabel#cle { color: #8a8580; font-size: 11px; font-weight: 700; }
+QLabel#val { color: #222; font-size: 13px; font-weight: 600; }
+QLabel#titreSec { color: #5b1722; font-size: 14px; font-weight: 800; }
+QLabel#gris { color: #7a7a7a; }
+QProgressBar { background: #f0ebe7; border: none; border-radius: 4px; max-height: 8px; }
+QProgressBar::chunk { border-radius: 4px; }
+QPushButton#ficheBtn { background: #9e1724; color: white; border: none; border-radius: 8px;
+    padding: 9px 22px; font-weight: 700; }
+QPushButton#ficheBtn:hover { background: #b3211c; }
+QPushButton#ficheBtn2 { background: white; color: #9e1724; border: 1px solid #e3b9bf;
+    border-radius: 8px; padding: 9px 22px; font-weight: 700; }
+QPushButton#ficheBtn2:hover { background: #fff1f2; }
+)");
+
+    // Petite étiquette colorée (statut, disponibilité…)
+    auto pastille = [](const QString &texte, const QString &fond, const QString &encre) {
+        auto *l = new QLabel(texte);
+        l->setStyleSheet(QString("QLabel { background: %1; color: %2; border-radius: 10px;"
+                                 " padding: 3px 10px; font-size: 11px; font-weight: 700; }")
+                             .arg(fond, encre));
+        l->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        return l;
+    };
+    auto carte = [] {
+        auto *f = new QFrame;
+        f->setObjectName("carte");
+        return f;
+    };
+    auto titre = [](const QString &t) {
+        auto *l = new QLabel(t);
+        l->setObjectName("titreSec");
+        return l;
+    };
+
+    auto *v = new QVBoxLayout(&dlg);
+    v->setContentsMargins(18, 18, 18, 18);
+    v->setSpacing(12);
+
+    // ---------------------------------------------------------- en-tête
+    auto *haut = new QFrame;
+    haut->setObjectName("ficheHaut");
+    auto *hh = new QHBoxLayout(haut);
+    hh->setContentsMargins(18, 16, 18, 16);
+    hh->setSpacing(14);
+    auto *avatar = new QLabel((a.prenom.left(1) + a.nom.left(1)).toUpper());
+    avatar->setObjectName("avatar");
+    avatar->setFixedSize(60, 60);
+    avatar->setAlignment(Qt::AlignCenter);
+    hh->addWidget(avatar);
+    auto *idt = new QVBoxLayout;
+    idt->setSpacing(2);
+    auto *nom = new QLabel(a.prenom + " " + a.nom);
+    nom->setStyleSheet("font-size: 20px; font-weight: 800;");
+    auto *sousTitre = new QLabel(a.grade.isEmpty() ? a.poste : a.poste + "  ·  " + a.grade);
+    sousTitre->setStyleSheet("font-size: 13px; color: #f6dfe2;");
+    idt->addWidget(nom);
+    idt->addWidget(sousTitre);
+    hh->addLayout(idt, 1);
+    hh->addWidget(pastille(a.dispo, fondDispo(a.dispo).name(), texteDispo(a.dispo).name()));
+    v->addWidget(haut);
+
+    // ---------------------------------------------------------- informations
+    auto *ci = carte();
+    auto *g = new QGridLayout(ci);
+    g->setContentsMargins(18, 14, 18, 14);
+    g->setHorizontalSpacing(24);
+    g->setVerticalSpacing(12);
+    const bool acces = ACCES.contains(a.poste) && !a.mdpHash.isEmpty();
+    const QList<QPair<QString, QString>> infos = {
+                                                   {"CIN", a.cin},
+                                                   {"TÉLÉPHONE", a.tel.isEmpty() ? "—" : a.tel},
+                                                   {"GRADE", a.grade.isEmpty() ? "—" : a.grade},
+                                                   {"SPÉCIALITÉ", a.specialite.isEmpty() ? "—" : a.specialite},
+                                                   {"INTERVENTIONS", QString::number(a.mois)},
+                                                   {"ACCÈS À L'APPLICATION", acces ? "Oui — " + ACCES.value(a.poste).join(", ") : "Non"}};
+    for (int k = 0; k < infos.size(); ++k) {
+        auto *bloc = new QVBoxLayout;
+        bloc->setSpacing(3);
+        auto *c = new QLabel(infos[k].first);
+        c->setObjectName("cle");
+        auto *val = new QLabel(infos[k].second);
+        val->setObjectName("val");
+        val->setWordWrap(true);
+        if (k == 5 && acces) val->setStyleSheet("color: #1e7a3c;");
+        bloc->addWidget(c);
+        bloc->addWidget(val);
+        g->addLayout(bloc, k / 3, k % 3);
+    }
+    for (int c = 0; c < 3; ++c) g->setColumnStretch(c, 1);
+    v->addWidget(ci);
+
+    // ---------------------------------------------------------- certification
+    auto *cc = carte();
+    auto *vc = new QVBoxLayout(cc);
+    vc->setContentsMargins(18, 14, 18, 14);
+    vc->setSpacing(8);
+    vc->addWidget(titre("Certification"));
+    if (a.certs.isEmpty()) {
+        auto *aucune = new QLabel("Aucune certification enregistrée.");
+        aucune->setObjectName("gris");
+        vc->addWidget(aucune);
+    }
+    for (const Certification &c : a.certs) {
+        const QDate today = QDate::currentDate();
+        const int reste = int(today.daysTo(c.echeance));
+        QString fond = "#dff3e4", encre = "#1e7a3c", etat = "Valide";
+        if (reste < 0) { fond = "#fde2e1"; encre = "#b3211c"; etat = "Expirée"; }
+        else if (reste <= ALERTE_JOURS) { fond = "#fff1d6"; encre = "#9a5b00";
+            etat = QString("Expire dans %1 j").arg(reste); }
+        auto *ligne = new QHBoxLayout;
+        auto *n = new QLabel(c.nom);
+        n->setObjectName("val");
+        ligne->addWidget(n, 1);
+        ligne->addWidget(pastille(etat, fond, encre));
+        vc->addLayout(ligne);
+        auto *dates = new QLabel(QString("Obtenue le %1  ·  Échéance le %2")
+                                     .arg(c.obtention.toString("dd/MM/yyyy"),
+                                          c.echeance.toString("dd/MM/yyyy")));
+        dates->setObjectName("gris");
+        vc->addWidget(dates);
+        // barre : part de la validité déjà écoulée
+        auto *barre = new QProgressBar;
+        barre->setTextVisible(false);
+        barre->setRange(0, std::max<qint64>(1, c.obtention.daysTo(c.echeance)));
+        barre->setValue(int(std::clamp<qint64>(c.obtention.daysTo(today), 0, barre->maximum())));
+        barre->setStyleSheet(QString("QProgressBar::chunk { background: %1; }").arg(encre));
+        vc->addWidget(barre);
+    }
+    v->addWidget(cc);
+
+    // ---------------------------------------------------------- formations recommandées
+    auto *cf = carte();
+    auto *vf = new QVBoxLayout(cf);
+    vf->setContentsMargins(18, 14, 18, 14);
+    vf->setSpacing(10);
+    vf->addWidget(titre("Formations recommandées"));
+    const QList<Recommandation> recos = recommandationsPour(a);
+    if (recos.isEmpty()) {
+        auto *ok = new QLabel("Aucune : le profil de l'agent est à jour.");
+        ok->setObjectName("gris");
+        vf->addWidget(ok);
+    }
+    for (int k = 0; k < recos.size(); ++k) {
+        const Recommandation &r = recos[k];
+        if (k > 0) {
+            auto *sep = new QFrame;
+            sep->setFixedHeight(1);
+            sep->setStyleSheet("background: #efe9e4;");
+            vf->addWidget(sep);
+        }
+        auto *ligne = new QHBoxLayout;
+        auto *n = new QLabel(r.certification);
+        n->setObjectName("val");
+        n->setWordWrap(true);
+        ligne->addWidget(n, 1);
+        if (r.inscrit) ligne->addWidget(pastille("Inscrit", "#dff3e4", "#1e7a3c"));
+        ligne->addWidget(r.urgente ? pastille(r.statut, "#fde2e1", "#b3211c")
+                                   : pastille(r.statut, "#fff1d6", "#9a5b00"));
+        vf->addLayout(ligne);
+        QString ou = "Aucune session programmée";
         if (r.sessionIndex >= 0) {
             const SessionFormation &s = m_sessions[r.sessionIndex];
-            ou = QString("%1, le %2").arg(s.lieu, s.date.toString("dd/MM/yyyy"));
+            ou = QString("Session : %1, le %2").arg(s.lieu, s.date.toString("dd/MM/yyyy"));
         }
-        recos += QString("<li><b>%1</b> (%2) — %3%4</li>")
-                     .arg(r.certification.toHtmlEscaped(), r.statut, ou.toHtmlEscaped(),
-                          r.inscrit ? " — <b>inscrit</b>" : "");
+        auto *det = new QLabel(r.motif.isEmpty() ? ou : r.motif + "\n" + ou);
+        det->setObjectName("gris");
+        det->setWordWrap(true);
+        vf->addWidget(det);
     }
-    if (recos.isEmpty()) recos = "<li>Aucune, le profil est à jour.</li>";
+    v->addWidget(cf);
 
-    QMessageBox box(this);
-    box.setWindowTitle("Fiche agent");
-    box.setTextFormat(Qt::RichText);
-    box.setText(QString("<h3>%1 — %2 %3</h3>"
-                        "<p>Poste : %4<br>Grade : %5<br>Spécialité : %6<br>"
-                        "Tél : %7<br>Disponibilité : %8</p>"
-                        "<b>Certifications</b><ul>%9</ul>"
-                        "<b>Formations recommandées</b><ul>%10</ul>")
-                    .arg(a.id, a.nom.toHtmlEscaped(), a.prenom.toHtmlEscaped(), a.poste,
-                         a.grade.isEmpty() ? "—" : a.grade,
-                         a.specialite.isEmpty() ? "—" : a.specialite, a.tel, a.dispo)
-                    .arg(certs, recos));
-    box.exec();
+    // ---------------------------------------------------------- boutons
+    auto *bas = new QHBoxLayout;
+    bas->addStretch();
+    if (!m_lectureSeule) {
+        auto *bMod = new QPushButton("Modifier cet agent");
+        bMod->setObjectName("ficheBtn2");
+        bMod->setCursor(Qt::PointingHandCursor);
+        connect(bMod, &QPushButton::clicked, &dlg, [&dlg, this, id] {
+            dlg.accept();
+            chargerDansFormulaire(id);
+        });
+        bas->addWidget(bMod);
+    }
+    auto *bFermer = new QPushButton("Fermer");
+    bFermer->setObjectName("ficheBtn");
+    bFermer->setCursor(Qt::PointingHandCursor);
+    bFermer->setDefault(true);
+    connect(bFermer, &QPushButton::clicked, &dlg, &QDialog::accept);
+    bas->addWidget(bFermer);
+    v->addLayout(bas);
+
+    dlg.exec();
 }
 
 void FireStation::supprimer(const QString &id)
@@ -1239,10 +1884,16 @@ void FireStation::supprimer(const QString &id)
                              "Vous ne pouvez pas supprimer votre propre compte pendant que vous êtes connecté.");
         return;
     }
-    if (QMessageBox::question(this, "Supprimer", "Supprimer l'agent " + id + " ?")
+    const int k = indexParId(id);
+    const QString qui = k < 0 ? QString() : m_agents[k].nom + " " + m_agents[k].prenom
+                                                + " (CIN " + m_agents[k].cin + ")";
+    if (QMessageBox::question(this, "Supprimer", "Supprimer l'agent " + qui + " ?")
         != QMessageBox::Yes) return;
-    const int i = indexParId(id);
-    if (i >= 0) m_agents.removeAt(i);
+    if (!m_agentTmp.supprimer(id)) {                                // Étape 4 : SUPPRIMER
+        erreurBase("Suppression", m_agentTmp.derniereErreur());
+        return;
+    }
+    chargerAgents();                       // actualiser l'affichage après la suppression
     for (SessionFormation &s : m_sessions)
         if (s.inscrits.removeAll(id) > 0) ++s.places;
     if (m_editingId == id) reinitialiser();
@@ -1257,54 +1908,114 @@ void FireStation::rafraichir()
     const QString q = edRecherche->text().trimmed().toLower();
     const QString f = cbFiltrePoste->currentIndex() == 0 ? QString() : cbFiltrePoste->currentText();
 
-    QList<const Agent *> L;
-    for (const Agent &a : m_agents) {
+    // Recherche : sur le critère choisi (Nom, Téléphone ou Certification)
+    const QString critere = cbCritere->currentText();
+    const QString saisie  = critere == "Téléphone" ? QString(q).remove(' ') : q;
+    QList<const FicheAgent *> L;
+    for (const FicheAgent &a : m_agents) {
         if (!f.isEmpty() && a.poste != f) continue;
-        const QString hay = (a.nom + " " + a.prenom + " " + a.grade + " " + a.specialite + " " + a.dispo).toLower();
-        if (!q.isEmpty() && !hay.contains(q)) continue;
+        QString valeur;
+        if (critere == "CIN") {
+            valeur = a.cin;                       // recherche par attribut unique
+        } else if (critere == "Téléphone") {
+            valeur = QString(a.tel).remove(' ');
+        } else if (critere == "Certification") {
+            QStringList noms;
+            for (const Certification &c : a.certs) noms << c.nom;
+            valeur = noms.join(" ");
+        } else {
+            valeur = a.nom + " " + a.prenom;
+        }
+        if (!saisie.isEmpty() && !valeur.toLower().contains(saisie)) continue;
         L << &a;
     }
+
+    // Tri : sur le critère choisi (Disponibilité, Grade ou Spécialité)
     const QString tri = cbTri->currentText();
-    std::stable_sort(L.begin(), L.end(), [&](const Agent *x, const Agent *y) {
-        if (tri == "Nom")   return x->nom < y->nom;
-        if (tri == "Grade") return GRADES.indexOf(x->grade) > GRADES.indexOf(y->grade);
+    std::stable_sort(L.begin(), L.end(), [&](const FicheAgent *x, const FicheAgent *y) {
+        if (tri == "Grade")      return GRADES.indexOf(x->grade) > GRADES.indexOf(y->grade);
+        if (tri == "Spécialité") return QString::localeAwareCompare(x->specialite, y->specialite) < 0;
         return ordreDispo(x->dispo) < ordreDispo(y->dispo);
     });
 
     tblAgents->setRowCount(0);
-    for (const Agent *a : L) {
+    for (const FicheAgent *a : L) {
         const int r = tblAgents->rowCount();
         tblAgents->insertRow(r);
-        tblAgents->setRowHeight(r, 44);
-        const QStringList vals = {a->id, a->nom + " " + a->prenom, a->poste,
-                                  a->grade.isEmpty() ? "—" : a->grade,
-                                  a->specialite.isEmpty() ? "—" : a->specialite};
-        for (int c = 0; c < vals.size(); ++c)
-            tblAgents->setItem(r, c, new QTableWidgetItem(vals[c]));
+        tblAgents->setRowHeight(r, 58);
+        Certification cert;                    // une certification par agent (table AGENT)
+        if (!a->certs.isEmpty()) cert = a->certs.first();
 
+        // Case sur deux lignes : valeur principale en gras, détail en gris dessous
+        auto deuxLignes = [&](int c, const QString &haut, const QString &bas,
+                              const QString &couleurBas = "#7a7a7a") {
+            tblAgents->setItem(r, c, new QTableWidgetItem);   // fond (survol, surlignage)
+            auto *lb = new QLabel(QString("<b>%1</b>%2")
+                                      .arg(haut.toHtmlEscaped(),
+                                           bas.isEmpty() ? QString()
+                                                         : QString("<br><span style='color:%1'>%2</span>")
+                                                               .arg(couleurBas, bas.toHtmlEscaped())));
+            lb->setWordWrap(true);
+            lb->setStyleSheet("QLabel { background: transparent; padding: 0 8px; }");
+            tblAgents->setCellWidget(r, c, lb);
+        };
+
+        auto *ic = new QTableWidgetItem(a->cin);          // le CIN identifie l'agent à l'écran
+        ic->setTextAlignment(Qt::AlignCenter);
+        tblAgents->setItem(r, 0, ic);
+        deuxLignes(1, a->nom + " " + a->prenom, a->tel);
+        QStringList detail;                                // grade · spécialité
+        if (!a->grade.isEmpty()) detail << a->grade;
+        if (!a->specialite.isEmpty()) detail << a->specialite;
+        deuxLignes(2, a->poste, detail.join("  ·  "));
+        if (cert.nom.isEmpty()) {
+            deuxLignes(3, "—", QString());
+        } else {
+            // échéance dépassée ou proche : en rouge, comme dans les alertes
+            const bool proche = cert.echeance.isValid()
+                                && QDate::currentDate().daysTo(cert.echeance) <= ALERTE_JOURS;
+            deuxLignes(3, cert.nom,
+                       cert.obtention.toString("dd/MM/yyyy") + "  →  "
+                           + cert.echeance.toString("dd/MM/yyyy"),
+                       proche ? "#b3211c" : "#7a7a7a");
+        }
+
+        // Disponibilité : case entière colorée (même style que le module Incidents)
         auto *disp = new QTableWidgetItem(a->dispo);
         disp->setTextAlignment(Qt::AlignCenter);
         disp->setBackground(fondDispo(a->dispo));
-        disp->setForeground(couleurDispo(a->dispo).darker(115));
-        tblAgents->setItem(r, 5, disp);
+        disp->setForeground(texteDispo(a->dispo));
+        QFont fd = disp->font();
+        fd.setBold(true);
+        disp->setFont(fd);
+        tblAgents->setItem(r, 4, disp);
 
         auto *w = new QWidget;
         auto *hl = new QHBoxLayout(w);
         hl->setContentsMargins(2, 2, 2, 2);
         hl->setSpacing(4);
         const QString id = a->id;
-        auto mk = [&](const QString &txt, const QString &tip) {
+        // Boutons sous forme d'icônes : le texte est dans l'info-bulle
+        auto mk = [&](const QString &type, const QString &tip, bool danger) {
             auto *b = new QToolButton;
-            b->setText(txt); b->setToolTip(tip); b->setCursor(Qt::PointingHandCursor);
+            b->setIcon(iconeAction(type, danger ? QColor("white") : QColor("#9e1724")));
+            b->setIconSize(QSize(18, 18));
+            b->setFixedSize(32, 32);
+            b->setToolTip(tip);
+            b->setCursor(Qt::PointingHandCursor);
+            b->setObjectName(danger ? "tableDelete" : "tableAction");
             hl->addWidget(b);
             return b;
         };
-        connect(mk("Voir", "Consulter"),    &QToolButton::clicked, this, [this, id] { consulter(id); });
+        connect(mk("voir", "Consulter la fiche", false), &QToolButton::clicked, this,
+                [this, id] { consulter(id); });
         if (!m_lectureSeule) {   // modification réservée au Responsable RH
-            connect(mk("Modifier", "Modifier"), &QToolButton::clicked, this, [this, id] { chargerDansFormulaire(id); });
-            connect(mk("Suppr.", "Supprimer"),  &QToolButton::clicked, this, [this, id] { supprimer(id); });
+            connect(mk("modifier", "Modifier", false), &QToolButton::clicked, this,
+                    [this, id] { chargerDansFormulaire(id); });
+            connect(mk("supprimer", "Supprimer cet agent", true), &QToolButton::clicked, this,
+                    [this, id] { supprimer(id); });
         }
-        tblAgents->setCellWidget(r, 6, w);
+        tblAgents->setCellWidget(r, 5, w);
     }
     majUtilisateurConnecte();
     mettreAJourAlertes();
@@ -1319,14 +2030,16 @@ void FireStation::ajouterAlerte(const QString &titre, const QString &detail, boo
     auto *h = new QHBoxLayout(f);
     h->setContentsMargins(12, 10, 12, 10);
 
-    auto *p = new QLabel(info ? "i" : "!");
+    auto *p = new QLabel(info ? "i" : "⚠");
     p->setObjectName(info ? "pastilleInfo" : "pastille");
-    p->setFixedSize(24, 24);
+    p->setFixedSize(info ? 24 : 34, info ? 24 : 34);
     p->setAlignment(Qt::AlignCenter);
     h->addWidget(p);
 
-    auto *t = new QLabel(QString("<b>%1</b><br><span style='color:#666'>%2</span>")
-                             .arg(titre.toHtmlEscaped(), detail.toHtmlEscaped()));
+    auto *t = new QLabel(QString("<span style='font-size:14px; font-weight:700; color:%3'>%1</span>"
+                                 "<br><span style='color:#5a5560'>%2</span>")
+                             .arg(titre.toHtmlEscaped(), detail.toHtmlEscaped(),
+                                  info ? "#1f4f8a" : "#981a27"));
     t->setWordWrap(true);
     h->addWidget(t, 1);
 
@@ -1357,8 +2070,8 @@ void FireStation::mettreAJourAlertes()
     int n = 0;
     int nRecos = 0;
     QSet<QString> agentsRecos;
-    for (const Agent &a : m_agents) {
-        const QString who = QString("%1 — %2 %3").arg(a.id, a.nom, a.prenom);
+    for (const FicheAgent &a : m_agents) {
+        const QString who = QString("%1 %2 (CIN %3)").arg(a.nom, a.prenom, a.cin);
 
         // Innovation 1 : renouvellement des certifications (SMS envoyé à l'agent)
         for (const Certification &c : a.certs) {
@@ -1368,7 +2081,7 @@ void FireStation::mettreAJourAlertes()
                                        : QString("expire dans %1 jour(s)").arg(d);
             const QString sms = m_smsEnvoyes.contains(cleSms(a, c))
                                     ? " — SMS de rappel envoyé à l'agent" : "";
-            const Agent copie = a;
+            const FicheAgent copie = a;
             const Certification cert = c;
             ajouterAlerte("Certification à renouveler",
                           QString("%1 — %2 %3%4").arg(who, c.nom, etat, sms), false, a.id,
@@ -1404,7 +2117,7 @@ void FireStation::mettreAJourAlertes()
 // ============================================================================
 //  Innovation 1 : SMS de renouvellement des certifications
 // ============================================================================
-QString FireStation::cleSms(const Agent &a, const Certification &c) const
+QString FireStation::cleSms(const FicheAgent &a, const Certification &c) const
 {
     return a.id + "|" + c.nom + "|" + c.echeance.toString(Qt::ISODate);
 }
@@ -1413,8 +2126,11 @@ QString FireStation::cleSms(const Agent &a, const Certification &c) const
 // (une seule fois par certification et par échéance).
 void FireStation::verifierEcheancesSms()
 {
+    // Rappels automatiques : simulés sauf si rappels_reels=true (quota de SMS)
+    m_smsAutomatique = true;
+
     const QDate today = QDate::currentDate();
-    for (const Agent &a : m_agents) {
+    for (const FicheAgent &a : m_agents) {
         for (const Certification &c : a.certs) {
             const int d = int(today.daysTo(c.echeance));
             if (d > ALERTE_JOURS) continue;
@@ -1431,25 +2147,41 @@ void FireStation::verifierEcheancesSms()
             m_smsEnvoyes.insert(cle);
         }
     }
+    m_smsAutomatique = false;
 }
 
-// Envoi d'un SMS en mode simulation : le message est enregistré dans le Journal SMS.
-// (Pour un envoi réel, il suffirait de remplacer le contenu de cette fonction
-//  par l'appel au service SMS d'un opérateur.)
+// Envoi d'un SMS à un agent (numéro pris dans la table AGENT).
+//  - Le message est toujours enregistré dans le Journal SMS.
+//  - Si une clé API est configurée (sms_config.ini), le SMS est envoyé RÉELLEMENT
+//    par la classe SmsGateway (API Brevo, TextBee ou Textbelt) ; le résultat est ajouté au journal.
+//  - Les rappels automatiques (certifications) restent simulés, sauf si
+//    rappels_reels=true, pour ne pas épuiser le quota de SMS.
 void FireStation::envoyerSms(const QString &tel, const QString &message, const QString &destinataire)
 {
-    QString numero = tel;
-    numero.remove(' ');
+    const QString numero = SmsGateway::formatInternational(tel);
     const QString horodatage = QDateTime::currentDateTime().toString("dd/MM/yyyy HH:mm");
     m_journalSms.prepend(QString("[%1] → %2 (%3) : %4").arg(horodatage, destinataire, numero, message));
-    statusBar()->showMessage(QString("SMS simulé envoyé à %1 (%2)").arg(destinataire, numero), 5000);
+
+    const bool reel = m_sms.estConfigure() && (!m_smsAutomatique || m_sms.rappelsReels());
+    if (reel) {
+        m_sms.envoyer(numero, message);
+        statusBar()->showMessage(QString("…  Envoi du SMS à %1 (%2)").arg(destinataire, numero), 5000);
+    } else {
+        statusBar()->showMessage(QString("✓  SMS enregistré pour %1 (%2) — mode simulation").arg(destinataire, numero), 5000);
+    }
 }
 
 // Réinitialisation du mot de passe depuis la page de connexion (code reçu par SMS)
 void FireStation::changerMotDePasse(const QString &identifiant, const QString &mdpHash)
 {
-    const int i = indexParId(identifiant);
-    if (i >= 0) m_agents[i].mdpHash = mdpHash;
+    QString id;                           // identifiant = CIN → id_agent interne
+    for (const FicheAgent &a : m_agents)
+        if (a.cin == identifiant) id = a.id;
+    if (!m_agentTmp.modifierMotDePasse(id, mdpHash)) {
+        erreurBase("Changement du mot de passe", m_agentTmp.derniereErreur());
+        return;
+    }
+    chargerAgents();
 }
 
 void FireStation::afficherJournalSms()
@@ -1458,7 +2190,11 @@ void FireStation::afficherJournalSms()
     dlg.setWindowTitle("Journal des SMS");
     dlg.resize(720, 400);
     auto *l = new QVBoxLayout(&dlg);
-    l->addWidget(etiquette("Mode simulation : les SMS sont enregistrés dans ce journal.", "sous"));
+    l->addWidget(etiquette(m_sms.estConfigure()
+                               ? "Envoi réel des SMS par API (clé API dans sms_config.ini). "
+                                 "Chaque envoi et son résultat sont enregistrés dans ce journal."
+                               : "Mode simulation : les SMS sont enregistrés dans ce journal "
+                                 "(fichier sms_config.ini absent).", "sous"));
     auto *liste = new QListWidget;
     liste->setWordWrap(true);
     liste->setAlternatingRowColors(true);
@@ -1470,14 +2206,14 @@ void FireStation::afficherJournalSms()
     l->addWidget(bb);
     dlg.exec();
 }
-
+//fonction d'envoi SMS pour authentifications
 // ============================================================================
 //  Innovation 2 : recommandation de certifications
 // ============================================================================
 // Pour un agent, détermine les certifications requises par son poste, sa
 // spécialité et son grade, puis propose la prochaine session disponible
 // (nom, lieu, date) pour celles qui manquent ou qui arrivent à échéance.
-QList<Recommandation> FireStation::recommandationsPour(const Agent &a) const
+QList<Recommandation> FireStation::recommandationsPour(const FicheAgent &a) const
 {
     const QDate today = QDate::currentDate();
     const int g = int(GRADES.indexOf(a.grade));
@@ -1553,7 +2289,7 @@ void FireStation::inscrire(const QString &agentId, int sessionIndex)
     const int i = indexParId(agentId);
     if (i < 0 || sessionIndex < 0 || sessionIndex >= m_sessions.size()) return;
     SessionFormation &s = m_sessions[sessionIndex];
-    const Agent &a = m_agents[i];
+    const FicheAgent &a = m_agents[i];
     if (s.places <= 0 || s.inscrits.contains(agentId)) return;
 
     if (QMessageBox::question(this, "Inscription",
@@ -1596,8 +2332,8 @@ QWidget *FireStation::creerFormationsWidget()
     rf->addWidget(new QLabel("Agent :"));
     auto *cb = new QComboBox;
     cb->addItem("Tous les agents", QString());
-    for (const Agent &a : m_agents)
-        cb->addItem(QString("%1 — %2 %3").arg(a.id, a.nom, a.prenom), a.id);
+    for (const FicheAgent &a : m_agents)
+        cb->addItem(QString("%1 %2 — CIN %3").arg(a.nom, a.prenom, a.cin), a.id);
     const int sel = cb->findData(m_formFiltre);
     cb->setCurrentIndex(sel < 0 ? 0 : sel);
     rf->addWidget(cb);
@@ -1610,7 +2346,7 @@ QWidget *FireStation::creerFormationsWidget()
 
     // --- calcul des recommandations
     QList<Recommandation> recos;
-    for (const Agent &a : m_agents) {
+    for (const FicheAgent &a : m_agents) {
         if (!m_formFiltre.isEmpty() && a.id != m_formFiltre) continue;
         recos += recommandationsPour(a);
     }
@@ -1641,7 +2377,9 @@ QWidget *FireStation::creerFormationsWidget()
     auto *t = new QTableWidget(int(recos.size()), 7);
     t->setHorizontalHeaderLabels({"AGENT", "CERTIFICATION", "MOTIF", "ÉTAT", "LIEU", "DATE", "ACTION"});
     t->verticalHeader()->hide();
-    t->setShowGrid(false);
+    t->setShowGrid(true);
+    t->setAlternatingRowColors(true);
+    new CoinsArrondis(t, 10);
     t->setMouseTracking(true);
     t->setEditTriggers(QAbstractItemView::NoEditTriggers);
     t->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -1651,7 +2389,7 @@ QWidget *FireStation::creerFormationsWidget()
 
     for (int r = 0; r < recos.size(); ++r) {
         const Recommandation &rc = recos[r];
-        const Agent &a = m_agents[indexParId(rc.agentId)];
+        const FicheAgent &a = m_agents[indexParId(rc.agentId)];
         t->setRowHeight(r, 46);
         t->setItem(r, 0, new QTableWidgetItem(a.nom + " " + a.prenom));
         auto *ic = new QTableWidgetItem(rc.certification);
@@ -1684,7 +2422,7 @@ QWidget *FireStation::creerFormationsWidget()
 
         if (!rc.inscrit && rc.sessionIndex >= 0 && !m_lectureSeule) {
             auto *b = new QPushButton("Inscrire");
-            b->setObjectName("rouge");
+            b->setObjectName("contour");
             b->setCursor(Qt::PointingHandCursor);
             const QString id = rc.agentId;
             const int si = rc.sessionIndex;
@@ -1716,7 +2454,9 @@ QWidget *FireStation::creerFormationsWidget()
     auto *tc = new QTableWidget(int(idx.size()), 5);
     tc->setHorizontalHeaderLabels({"DATE", "CERTIFICATION", "LIEU", "PLACES RESTANTES", "INSCRITS"});
     tc->verticalHeader()->hide();
-    tc->setShowGrid(false);
+    tc->setShowGrid(true);
+    tc->setAlternatingRowColors(true);
+    new CoinsArrondis(tc, 10);
     tc->setEditTriggers(QAbstractItemView::NoEditTriggers);
     tc->setSelectionMode(QAbstractItemView::NoSelection);
     tc->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
@@ -1763,12 +2503,13 @@ void FireStation::exporterPdf()
     deSemaine->setCalendarPopup(true);
     deSemaine->setDisplayFormat("dd/MM/yyyy");
     auto *sbNombre = new QSpinBox;
-    sbNombre->setRange(1, 8);
+    sbNombre->setRange(3, 8);   // minimum 3 : 1 chef + 1 chauffeur + 1 agent de terrain
     sbNombre->setValue(3);
     form->addRow("Semaine du :", deSemaine);
     form->addRow("Agents par garde :", sbNombre);
     auto *aide = new QLabel("Le planning commence le lundi de la semaine choisie.\n"
-                            "Chaque jour : garde de jour (08h-20h) et garde de nuit (20h-08h).");
+                            "Chaque jour : garde de jour (08h-20h) et garde de nuit (20h-08h).\n"
+                            "Chaque garde : 1 chef, 1 chauffeur et au moins 1 agent de terrain (minimum 3).");
     aide->setStyleSheet("color:#777;");
     form->addRow(aide);
     auto *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
@@ -1794,14 +2535,18 @@ void FireStation::exporterPdf()
 bool FireStation::genererPlanningPdf(const QString &chemin, QDate debut, int agentsParGarde)
 {
     // --- Agents pouvant être planifiés
-    QList<const Agent *> equipe, exclus;
-    for (const Agent &a : m_agents) {
+    QList<const FicheAgent *> equipe, exclus;
+    for (const FicheAgent &a : m_agents) {
         if (!estOperationnel(a.poste)) continue;
         if (a.dispo == "En congé" || a.dispo == "En formation") exclus << &a;
         else equipe << &a;
     }
-    if (equipe.size() < 2) {
-        QMessageBox::warning(this, "Planning", "Il faut au moins 2 agents opérationnels disponibles.");
+    // Il faut deux équipes complètes de 3 qui se relaient (pas deux gardes de suite)
+    if (equipe.size() < 6) {
+        QMessageBox::warning(this, "Planning",
+                             QString("Il faut au moins 6 agents opérationnels disponibles "
+                                     "(deux équipes de 3 qui se relaient).\nDisponibles actuellement : %1.")
+                                 .arg(equipe.size()));
         return false;
     }
     // Rotation d'une semaine à l'autre : l'ordre de départ des agents est décalé selon
@@ -1816,48 +2561,48 @@ bool FireStation::genererPlanningPdf(const QString &chemin, QDate debut, int age
     const bool chauffeursDeNuit = semaine % 2 == 1;
 
     // Pour éviter deux gardes de suite, il faut au moins 2 équipes complètes
-    const int parGarde = std::max(1, std::min(agentsParGarde, int(equipe.size()) / 2));
+    const int parGarde = std::max(3, std::min(agentsParGarde, int(equipe.size()) / 2));
 
     // --- Construction des 14 gardes (7 jours x jour/nuit) par rotation
     const int sergent = int(GRADES.indexOf("Sergent"));
     // Plafond de gardes par agent sur la semaine (répartition équitable)
     const int plafond = (14 * parGarde + int(equipe.size()) - 1) / int(equipe.size());
-    QMap<const Agent *, int> nbJour, nbNuit;
-    QList<const Agent *> precedente;
-    QVector<QList<const Agent *>> gardes(14);
+    QMap<const FicheAgent *, int> nbJour, nbNuit;
+    QList<const FicheAgent *> precedente;
+    QVector<QList<const FicheAgent *>> gardes(14);
 
     for (int g = 0; g < 14; ++g) {
-        QList<const Agent *> choisis;
-        auto nbTotal = [&](const Agent *a) { return nbJour.value(a) + nbNuit.value(a); };
+        QList<const FicheAgent *> choisis;
+        auto nbTotal = [&](const FicheAgent *a) { return nbJour.value(a) + nbNuit.value(a); };
         // candidats libres, triés : le moins de gardes d'abord
         auto candidats = [&](auto filtre) {
-            QList<const Agent *> c;
-            for (const Agent *a : equipe)
+            QList<const FicheAgent *> c;
+            for (const FicheAgent *a : equipe)
                 if (!choisis.contains(a) && !precedente.contains(a) && nbTotal(a) < plafond && filtre(a))
                     c << a;
-            std::stable_sort(c.begin(), c.end(), [&](const Agent *x, const Agent *y) {
+            std::stable_sort(c.begin(), c.end(), [&](const FicheAgent *x, const FicheAgent *y) {
                 return nbTotal(x) < nbTotal(y);
             });
             return c;
         };
         // 1) un gradé, qui sera chef de garde
-        const auto grades = candidats([&](const Agent *a) { return GRADES.indexOf(a->grade) >= sergent; });
+        const auto grades = candidats([&](const FicheAgent *a) { return GRADES.indexOf(a->grade) >= sergent; });
         if (!grades.isEmpty()) choisis << grades.first();
         const bool sansChauffeur = (g == 0 && chauffeursDeNuit);
         // 2) un chauffeur pour conduire l'engin
         if (choisis.size() < parGarde && !sansChauffeur) {
-            const auto chauffeurs = candidats([](const Agent *a) { return a->poste == "Chauffeur"; });
+            const auto chauffeurs = candidats([](const FicheAgent *a) { return a->poste == "Chauffeur"; });
             if (!chauffeurs.isEmpty()) choisis << chauffeurs.first();
         }
         // 3) compléter l'équipe
-        auto autres = candidats([&](const Agent *a) { return !(sansChauffeur && a->poste == "Chauffeur"); });
+        auto autres = candidats([&](const FicheAgent *a) { return !(sansChauffeur && a->poste == "Chauffeur"); });
         while (choisis.size() < parGarde && !autres.isEmpty()) choisis << autres.takeFirst();
         // 4) en dernier recours (effectif trop faible), lever les contraintes
-        for (const Agent *a : equipe)
+        for (const FicheAgent *a : equipe)
             if (choisis.size() < parGarde && !choisis.contains(a)) choisis << a;
 
-        for (const Agent *a : choisis) (g % 2 == 0 ? nbJour : nbNuit)[a]++;
-        std::stable_sort(choisis.begin(), choisis.end(), [](const Agent *x, const Agent *y) {
+        for (const FicheAgent *a : choisis) (g % 2 == 0 ? nbJour : nbNuit)[a]++;
+        std::stable_sort(choisis.begin(), choisis.end(), [](const FicheAgent *x, const FicheAgent *y) {
             return GRADES.indexOf(x->grade) > GRADES.indexOf(y->grade);   // chef de garde en premier
         });
         gardes[g] = choisis;
@@ -1866,15 +2611,15 @@ bool FireStation::genererPlanningPdf(const QString &chemin, QDate debut, int age
 
     // --- Mise en page HTML
     QString chef = "—", rh = "—";
-    for (const Agent &ag : m_agents) {
+    for (const FicheAgent &ag : m_agents) {
         if (ag.poste == "Chef de caserne" && chef == "—") chef = ag.nom + " " + ag.prenom;
         if (ag.poste == "Responsable RH" && rh == "—")   rh   = ag.nom + " " + ag.prenom;
     }
     const QStringList jours = {"Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche"};
-    auto cellule = [](const QList<const Agent *> &l) {
+    auto cellule = [](const QList<const FicheAgent *> &l) {
         QStringList lignes;
         for (int i = 0; i < l.size(); ++i) {
-            const Agent *a = l[i];
+            const FicheAgent *a = l[i];
             lignes << QString("%1%2 %3 %4 <span style='color:#777777'>(%5)</span>")
                           .arg(i == 0 ? "&#9733; " : "", a->grade, a->nom.toHtmlEscaped(),
                                a->prenom.toHtmlEscaped(), a->poste);
@@ -1892,18 +2637,18 @@ bool FireStation::genererPlanningPdf(const QString &chemin, QDate debut, int age
     }
 
     QString lignesBilan;
-    QList<const Agent *> tries = equipe;
-    std::stable_sort(tries.begin(), tries.end(), [](const Agent *x, const Agent *y) {
+    QList<const FicheAgent *> tries = equipe;
+    std::stable_sort(tries.begin(), tries.end(), [](const FicheAgent *x, const FicheAgent *y) {
         return GRADES.indexOf(x->grade) > GRADES.indexOf(y->grade);
     });
-    for (const Agent *a : tries)
+    for (const FicheAgent *a : tries)
         lignesBilan += QString("<tr><td>%1 %2</td><td>%3</td><td>%4</td><td>%5</td>"
                                "<td align='center'>%6</td><td align='center'>%7</td><td align='center'><b>%8</b></td></tr>")
                            .arg(a->nom.toHtmlEscaped(), a->prenom.toHtmlEscaped(), a->poste, a->grade, a->tel)
                            .arg(nbJour.value(a)).arg(nbNuit.value(a)).arg(nbJour.value(a) + nbNuit.value(a));
 
     QStringList nomsExclus;
-    for (const Agent *a : exclus) nomsExclus << QString("%1 %2 (%3)").arg(a->nom, a->prenom, a->dispo);
+    for (const FicheAgent *a : exclus) nomsExclus << QString("%1 %2 (%3)").arg(a->nom, a->prenom, a->dispo);
     const QString remarque = parGarde < agentsParGarde
                                  ? QString("<p style='color:#b3211c'>Effectif insuffisant : %1 agent(s) par garde au lieu de %2.</p>")
                                        .arg(parGarde).arg(agentsParGarde)

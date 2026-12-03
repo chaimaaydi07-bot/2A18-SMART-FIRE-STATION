@@ -8,6 +8,9 @@
 #include <QMap>
 #include <functional>
 #include "pageconnexion.h"
+#include "incidents.h"
+#include "agent.h"
+#include "smsgateway.h"   // envoi réel des SMS (API Textbelt, clé API)
 
 class QLineEdit;
 class QComboBox;
@@ -20,6 +23,9 @@ class QScrollArea;
 class QFrame;
 class QDateEdit;
 class QWidget;
+class smart;
+class FormationsWindow;
+class vehicules;
 
 struct Certification {
     QString nom;
@@ -27,13 +33,14 @@ struct Certification {
     QDate   echeance;
 };
 
-// Agent de l'USPC
+// Fiche d'un agent telle qu'elle est affichée par l'interface (couche Vue).
+// Les données viennent de la table AGENT via la classe Agent (couche Modèle).
 // Les utilisateurs de l'application sont des agents qui ont un mot de passe ;
 // leur rôle (droits d'accès) correspond à leur poste.
-struct Agent {
-    QString id, nom, prenom, poste, grade, specialite, tel, dispo;
+struct FicheAgent {
+    QString id, nom, prenom, poste, grade, specialite, tel, cin, dispo;
     QList<Certification> certs;
-    int mois = 0;                   // interventions sur les 30 derniers jours (statistiques)
+    int mois = 0;                   // nombre d'interventions (table INTERVENTION, statistiques)
     QString mdpHash;                // mot de passe chiffré (vide = n'utilise pas l'application)
 };
 
@@ -64,6 +71,7 @@ struct CertRow {
     QLineEdit *nom   = nullptr;
     QDateEdit *obt   = nullptr;
     QDateEdit *ech   = nullptr;
+    QLabel    *err   = nullptr;   // message d'erreur sous les dates
 };
 
 class FireStation : public QMainWindow
@@ -104,9 +112,16 @@ private:
     QWidget *creerFormationsWidget();
 
     void chargerDonnees();
+    void chargerAgents();                       // lit la table AGENT (Agent::afficher)
+    void erreurBase(const QString &action, const QString &detail);
+    Agent versAgent(const FicheAgent &f) const; // fiche de l'interface → objet Agent
     void chargerSessions();
-    bool lireFormulaire(Agent &a, QString &erreur);
-    QString nouvelId() const;
+    bool lireFormulaire(FicheAgent &a, QString &erreur);
+    // Contrôle de saisie : message d'erreur affiché sous le champ concerné
+    void erreurChamp(QWidget *champ, const QString &message);
+    void effacerErreurChamp(QWidget *champ);
+    void effacerErreursChamps();
+    void verifierDatesCert(const CertRow &r);
     int indexParId(const QString &id) const;
 
     void consulter(const QString &id);
@@ -129,17 +144,20 @@ private:
 
     // Innovation 1 : SMS de renouvellement des certifications
     void verifierEcheancesSms();           // envoi automatique
-    QString cleSms(const Agent &a, const Certification &c) const;
+    QString cleSms(const FicheAgent &a, const Certification &c) const;
 
     // Innovation 2 : recommandation de certifications
-    QList<Recommandation> recommandationsPour(const Agent &a) const;
+    QList<Recommandation> recommandationsPour(const FicheAgent &a) const;
     void inscrire(const QString &agentId, int sessionIndex);
 
-    QList<Agent>            m_agents;
+    Agent                   m_agentTmp;     // objet Agent utilisé pour appeler le CRUD
+    QList<FicheAgent>            m_agents;
     QList<SessionFormation> m_sessions;
     QString                 m_editingId;
     QSet<QString>           m_smsEnvoyes;   // certifications déjà notifiées par SMS
     QStringList             m_journalSms;   // historique des SMS
+    SmsGateway              m_sms;          // envoi réel des SMS (clé API dans sms_config.ini)
+    bool                    m_smsAutomatique = false;   // vrai pendant les rappels automatiques
 
     // navigation
     QStackedWidget *pages = nullptr;
@@ -153,14 +171,16 @@ private:
     QLabel       *lblFormTitle = nullptr;
     QComboBox    *cbPoste = nullptr, *cbGrade = nullptr, *cbSpec = nullptr, *cbDispo = nullptr;
     QLineEdit    *edNom = nullptr, *edPrenom = nullptr, *edTel = nullptr, *edMdp = nullptr;
+    QLineEdit    *edCin = nullptr;
     QFrame       *m_carteFormulaire = nullptr;
     QVBoxLayout  *certsLayout = nullptr;
     QList<CertRow> m_certRows;
     QLabel       *lblErreur = nullptr;
+    QMap<QWidget *, QLabel *> m_erreursChamps;   // champ -> son message d'erreur
     QPushButton  *btnAjouter = nullptr, *btnModifier = nullptr;
 
     // liste
-    QComboBox    *cbTri = nullptr, *cbFiltrePoste = nullptr;
+    QComboBox    *cbTri = nullptr, *cbFiltrePoste = nullptr, *cbCritere = nullptr;
     QLineEdit    *edRecherche = nullptr;
     QTableWidget *tblAgents = nullptr;
     QVBoxLayout  *alertesLayout = nullptr;
@@ -169,6 +189,11 @@ private:
     QLabel       *lblActeur = nullptr;
     QLabel       *lblAVenir = nullptr;
     QMap<QString, QPushButton *> m_boutonsModules;
+    QWidget      *pageIncidents = nullptr;     // module Incidents
+    vehicules    *pageVehicules = nullptr;     // module Vehicules (cree a la 1re ouverture)
+    FormationsWindow *pageFormations = nullptr;
+    smart        *pageEquipements = nullptr;   // module Equipements (cree a la 1re ouverture)
+    QString       m_nomConnecte;            // nom de l'agent connecte
     bool          m_lectureSeule = false;   // true = consultation uniquement
     QString       m_idConnecte;             // ID de l'agent connecté
     QString       m_roleConnecte;           // rôle de l'agent connecté
