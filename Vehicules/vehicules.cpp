@@ -186,6 +186,7 @@ bool vehicules::chargerDepuisBase()
     colorierLignes();
     rechercher();
     selectionnerVehicule(idSelectionne);
+    majLocalisationsCarte();
     return true;
 }
 

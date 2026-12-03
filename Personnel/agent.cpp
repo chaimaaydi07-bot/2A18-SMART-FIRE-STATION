@@ -188,3 +188,44 @@ bool Agent::supprimer(QString id)
     erreur = ok ? QString() : query.lastError().text();
     return ok;
 }
+// ============================================================================
+//  Scénario Arduino : contrôle d'entrée du personnel par carte RFID
+// ============================================================================
+// Cherche dans AGENT l'agent dont la carte RFID (colonne badge) a été lue par
+// l'Arduino. Remplit l'objet (id, nom, prénom, poste, disponibilité).
+bool Agent::chargerParBadge(QString badge)
+{
+    QSqlQuery query;
+    query.prepare("SELECT id_agent, nom, prenom, poste, disponibilite "
+                  "FROM AGENT WHERE badge = :badge");
+    query.bindValue(":badge", badge.trimmed().toUpper());
+
+    if (!query.exec()) {
+        erreur = query.lastError().text();
+        return false;
+    }
+    if (!query.next()) {            // aucune carte enregistrée avec ce numéro
+        erreur.clear();
+        return false;
+    }
+    id            = query.value(0).toString();
+    nom           = query.value(1).toString();
+    prenom        = query.value(2).toString();
+    poste         = query.value(3).toString();
+    disponibilite = query.value(4).toString();
+    erreur.clear();
+    return true;
+}
+
+// Met à jour la disponibilité d'un agent (ex. « En repos » -> « Disponible » à son arrivée)
+bool Agent::changerDisponibilite(QString id, QString disponibilite)
+{
+    QSqlQuery query;
+    query.prepare("UPDATE AGENT SET disponibilite = :dispo WHERE id_agent = :id");
+    query.bindValue(":dispo", disponibilite);
+    query.bindValue(":id", id.toInt());
+
+    const bool ok = query.exec() && query.numRowsAffected() > 0;
+    erreur = ok ? QString() : query.lastError().text();
+    return ok;
+}

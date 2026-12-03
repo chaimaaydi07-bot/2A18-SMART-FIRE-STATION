@@ -5,15 +5,28 @@
 // planifier()     -> UPDATE des dates de maintenance
 // Les ? sont des parametres : ne pas construire du SQL avec les saisies utilisateur.
 #include "vehiculerepository.h"
+#include "vehicules_utils.h"
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QSqlError>
 #include <QVariant>
+#include <cmath>
 
 namespace {
 // Limites correspondant aux colonnes de la table Oracle.
 bool verifierVehicule(const VehiculeRecord &vehicule, QString &erreur)
 {
+    for (const QDate &date : {vehicule.achat, vehicule.entretien, vehicule.prochainEntretien}) {
+        if (date.isValid() && (date < QDate(1900, 1, 1) || date > QDate(2100, 12, 31))) {
+            erreur = "Les dates doivent être entre le 01/01/1900 et le 31/12/2100 (jj/mm/aaaa).";
+            return false;
+        }
+    }
+    if (!VehiculesDetail::matriculeValide(vehicule.matricule.trimmed())) {
+        erreur = "Matricule invalide : saisissez des chiffres avant et après TU (ex. : 123TU1234).";
+        return false;
+    }
+
     bool textesValides = !vehicule.matricule.trimmed().isEmpty()
     && vehicule.matricule.size() <= 20
         && !vehicule.type.isEmpty() && vehicule.type.size() <= 40
@@ -31,6 +44,12 @@ bool verifierVehicule(const VehiculeRecord &vehicule, QString &erreur)
                           && vehicule.kilometrage >= 0 && vehicule.kilometrage <= 9999999999LL;
     if (!nombresValides) {
         erreur = "Le carburant doit être entre 0 et 100 %, et le kilométrage positif ou nul.";
+        return false;
+    }
+
+    if (vehicule.achat.isValid() && vehicule.entretien.isValid()
+        && vehicule.entretien <= vehicule.achat) {
+        erreur = "La dernière maintenance doit être après la date d'achat.";
         return false;
     }
 
@@ -231,8 +250,35 @@ bool VehiculeRepository::supprimer(const QString &id, QString &erreur) {
     return terminerTransaction(base, requete, requeteReussie, erreur);
 }
 
+bool VehiculeRepository::localiser(const QString &id, double latitude, double longitude, QString &erreur) {
+    erreur.clear();
+    if (id.trimmed().isEmpty() || !std::isfinite(latitude) || !std::isfinite(longitude)
+        || latitude < 30.0 || latitude > 37.6 || longitude < 7.4 || longitude > 11.7) {
+        erreur = "Sélectionnez un véhicule et une position dans la zone de la Tunisie.";
+        return false;
+    }
+    QSqlDatabase base = connexion(erreur);
+    if (!erreur.isEmpty()) return false;
+    if (!base.transaction()) { erreur = messageErreur(base.lastError()); return false; }
+    QSqlQuery requete(base);
+    if (!verrouiller(requete, id, erreur)) return terminerTransaction(base, requete, false, erreur);
+    const QString position = QString::number(latitude, 'f', 6) + ", " + QString::number(longitude, 'f', 6);
+    bool succes = executer(requete, "UPDATE VEHICULE SET localisation=? WHERE id_vehicule=?", {position, id}, erreur);
+    if (succes && requete.numRowsAffected() == 0) {
+        erreur = "Ce véhicule n'existe plus. Actualisez la liste.";
+        succes = false;
+    }
+    return terminerTransaction(base, requete, succes, erreur);
+}
+
 bool VehiculeRepository::planifier(const QVector<QPair<QString, QDate>> &dates, QString &erreur) {
     erreur.clear();
+    for (const auto &date : dates) {
+        if (!date.second.isValid() || date.second < QDate(1900, 1, 1) || date.second > QDate(2100, 12, 31)) {
+            erreur = "La date de maintenance doit être entre le 01/01/1900 et le 31/12/2100.";
+            return false;
+        }
+    }
     QSqlDatabase base = connexion(erreur);
     if (!erreur.isEmpty()) {
         return false;

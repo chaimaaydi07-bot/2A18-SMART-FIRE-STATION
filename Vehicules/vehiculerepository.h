@@ -33,6 +33,7 @@ public:
     static bool charger(QVector<VehiculeRecord> &records, QString &erreur);
     static bool enregistrer(VehiculeRecord &record, bool modification, QString &erreur);
     static bool supprimer(const QString &id, QString &erreur);
+    static bool localiser(const QString &id, double latitude, double longitude, QString &erreur);
     static bool planifier(const QVector<QPair<QString, QDate>> &dates, QString &erreur);
 };
 #endif
