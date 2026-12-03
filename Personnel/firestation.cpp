@@ -723,6 +723,15 @@ FireStation::FireStation(QWidget *parent) : QMainWindow(parent)
     connect(cbTri, &QComboBox::currentTextChanged, this, [this] { rafraichir(); });
 
     reinitialiser();
+    // Résultat de chaque envoi réel de SMS, ajouté au Journal SMS
+    connect(&m_sms, &SmsGateway::termine, this,
+            [this](bool ok, const QString &numero, const QString &detail) {
+                const QString h = QDateTime::currentDateTime().toString("dd/MM/yyyy HH:mm");
+                m_journalSms.prepend(ok ? QString("[%1] ✔ SMS réellement envoyé à %2 (%3)").arg(h, numero, detail)
+                                        : QString("[%1] ✖ SMS non envoyé à %2 : %3").arg(h, numero, detail));
+                statusBar()->showMessage(ok ? "✔  SMS envoyé à " + numero
+                                            : "✖  SMS non envoyé : " + detail, 8000);
+            });
     verifierEcheancesSms();     // Innovation 1 : SMS automatiques au démarrage
     rafraichir();
 }
@@ -2117,6 +2126,9 @@ QString FireStation::cleSms(const FicheAgent &a, const Certification &c) const
 // (une seule fois par certification et par échéance).
 void FireStation::verifierEcheancesSms()
 {
+    // Rappels automatiques : simulés sauf si rappels_reels=true (quota de SMS)
+    m_smsAutomatique = true;
+
     const QDate today = QDate::currentDate();
     for (const FicheAgent &a : m_agents) {
         for (const Certification &c : a.certs) {
@@ -2135,18 +2147,28 @@ void FireStation::verifierEcheancesSms()
             m_smsEnvoyes.insert(cle);
         }
     }
+    m_smsAutomatique = false;
 }
 
-// Envoi d'un SMS en mode simulation : le message est enregistré dans le Journal SMS.
-// (Pour un envoi réel, il suffirait de remplacer le contenu de cette fonction
-//  par l'appel au service SMS d'un opérateur.)
+// Envoi d'un SMS à un agent (numéro pris dans la table AGENT).
+//  - Le message est toujours enregistré dans le Journal SMS.
+//  - Si une clé API est configurée (sms_config.ini), le SMS est envoyé RÉELLEMENT
+//    par la classe SmsGateway (API Brevo, TextBee ou Textbelt) ; le résultat est ajouté au journal.
+//  - Les rappels automatiques (certifications) restent simulés, sauf si
+//    rappels_reels=true, pour ne pas épuiser le quota de SMS.
 void FireStation::envoyerSms(const QString &tel, const QString &message, const QString &destinataire)
 {
-    QString numero = tel;
-    numero.remove(' ');
+    const QString numero = SmsGateway::formatInternational(tel);
     const QString horodatage = QDateTime::currentDateTime().toString("dd/MM/yyyy HH:mm");
     m_journalSms.prepend(QString("[%1] → %2 (%3) : %4").arg(horodatage, destinataire, numero, message));
-    statusBar()->showMessage(QString("✓  SMS envoyé à %1 (%2)").arg(destinataire, numero), 5000);
+
+    const bool reel = m_sms.estConfigure() && (!m_smsAutomatique || m_sms.rappelsReels());
+    if (reel) {
+        m_sms.envoyer(numero, message);
+        statusBar()->showMessage(QString("…  Envoi du SMS à %1 (%2)").arg(destinataire, numero), 5000);
+    } else {
+        statusBar()->showMessage(QString("✓  SMS enregistré pour %1 (%2) — mode simulation").arg(destinataire, numero), 5000);
+    }
 }
 
 // Réinitialisation du mot de passe depuis la page de connexion (code reçu par SMS)
@@ -2168,7 +2190,11 @@ void FireStation::afficherJournalSms()
     dlg.setWindowTitle("Journal des SMS");
     dlg.resize(720, 400);
     auto *l = new QVBoxLayout(&dlg);
-    l->addWidget(etiquette("Mode simulation : les SMS sont enregistrés dans ce journal.", "sous"));
+    l->addWidget(etiquette(m_sms.estConfigure()
+                               ? "Envoi réel des SMS par API (clé API dans sms_config.ini). "
+                                 "Chaque envoi et son résultat sont enregistrés dans ce journal."
+                               : "Mode simulation : les SMS sont enregistrés dans ce journal "
+                                 "(fichier sms_config.ini absent).", "sous"));
     auto *liste = new QListWidget;
     liste->setWordWrap(true);
     liste->setAlternatingRowColors(true);

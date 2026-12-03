@@ -6,12 +6,16 @@ TARGET = FireStation
 
 INCLUDEPATH += ../Incidents ../Equipements ../Vehicules ../Formations
 
+# Dossier des sources : sert à trouver sms_config.ini (compte SMS, non poussé sur GitHub)
+DEFINES += DOSSIER_SOURCES=\\\"$$PWD\\\"
+
 SOURCES += \
     ../Equipements/equipement_extra.cpp \
     ../Vehicules/vehicules_view.cpp \
     connection.cpp \
     main.cpp \
     agent.cpp \
+    smsgateway.cpp \
     firestation.cpp \
     logoanime.cpp \
     pageconnexion.cpp \
@@ -24,6 +28,7 @@ HEADERS += \
     ../Equipements/equipement_extra.h \
     ../Vehicules/vehicules_utils.h \
     agent.h \
+    smsgateway.h \
     connection.h \
     firestation.h \
     logoanime.h \

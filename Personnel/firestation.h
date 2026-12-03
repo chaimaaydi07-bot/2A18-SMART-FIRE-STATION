@@ -10,6 +10,7 @@
 #include "pageconnexion.h"
 #include "incidents.h"
 #include "agent.h"
+#include "smsgateway.h"   // envoi réel des SMS (API Textbelt, clé API)
 
 class QLineEdit;
 class QComboBox;
@@ -155,6 +156,8 @@ private:
     QString                 m_editingId;
     QSet<QString>           m_smsEnvoyes;   // certifications déjà notifiées par SMS
     QStringList             m_journalSms;   // historique des SMS
+    SmsGateway              m_sms;          // envoi réel des SMS (clé API dans sms_config.ini)
+    bool                    m_smsAutomatique = false;   // vrai pendant les rappels automatiques
 
     // navigation
     QStackedWidget *pages = nullptr;
