@@ -46,6 +46,7 @@ SOURCES += ../Incidents/incident.cpp
 HEADERS += ../Incidents/incident.h
 SOURCES += ../Vehicules/vehiculerepository.cpp
 HEADERS += ../Vehicules/vehiculerepository.h
+HEADERS += ../Vehicules/cartevehicules.h
 
 SOURCES += ../Formations/formation.cpp ../Formations/inscription.cpp ../Formations/formationswindow.cpp
 HEADERS += ../Formations/formation.h ../Formations/inscription.h ../Formations/formationswindow.h
