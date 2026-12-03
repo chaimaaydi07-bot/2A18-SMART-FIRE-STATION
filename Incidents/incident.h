@@ -69,6 +69,9 @@ public:
     static bool archiver(const QString &id,
                          QString &erreur);
 
+    static bool restaurer(const QString &id, const QString &statut,
+                          QString &erreur);
+
 };
 
 #endif // INCIDENT_H

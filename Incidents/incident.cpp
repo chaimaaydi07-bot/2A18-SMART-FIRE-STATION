@@ -343,3 +343,17 @@ bool Incident::archiver(const QString &id,
 
     return executer(sql, QVariantList {id}, erreur, true);
 }
+
+// Restaurer la ligne existante sans changer son code ni son identifiant.
+bool Incident::restaurer(const QString &id, const QString &statut,
+                         QString &erreur)
+{
+    if (statut != "Signalé" && statut != "En cours" && statut != "Terminé") {
+        erreur = "Statut de restauration invalide.";
+        return false;
+    }
+
+    return executer(
+        "UPDATE INCIDENT SET statut = ? WHERE id_incident = ? AND statut = 'Archivé'",
+        QVariantList {statut, id}, erreur, true);
+}

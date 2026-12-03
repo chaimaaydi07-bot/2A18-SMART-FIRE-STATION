@@ -1,4 +1,5 @@
 #include <QtWidgets>
+#include <QSystemTrayIcon>
 #include <QPainterPath>
 #include <QPdfWriter>
 #include <QPageLayout>
@@ -45,6 +46,12 @@ static QString calculatePriority(const Incident &incident)
         return "Normale";
 
     return "Faible";
+}
+
+static bool isUrgentActive(const Incident &incident)
+{
+    return !incident.getArchived() && incident.getStatus() != "Terminé"
+        && calculatePriority(incident) == "Urgente";
 }
 
 class AnimatedTitle : public QLabel {
@@ -671,6 +678,7 @@ public:
 private:
     std::vector<Incident> incidents;
 
+    QSystemTrayIcon *priorityTray = nullptr;
     QString selectedId;
     int brightness = 100;
 
@@ -1086,6 +1094,10 @@ private:
         countLabel = new QLabel;
         countLabel->setObjectName("count");
 
+        auto *archivesButton = createButton("Archives");
+        connect(archivesButton, &QPushButton::clicked,
+                this, [this] { showArchives(); });
+        listTitleRow->addWidget(archivesButton);
         listTitleRow->addWidget(countLabel);
         list->addLayout(listTitleRow);
 
@@ -1575,6 +1587,27 @@ private:
         }
     }
 
+    void notifyUrgentIncident(const Incident &incident)
+    {
+        if (!isUrgentActive(incident) || !QSystemTrayIcon::isSystemTrayAvailable()
+            || !QSystemTrayIcon::supportsMessages())
+            return;
+
+        if (!priorityTray) {
+            const QIcon icon = style()->standardIcon(QStyle::SP_MessageBoxWarning);
+            priorityTray = new QSystemTrayIcon(icon, this);
+            priorityTray->setToolTip("Smart Fire Station");
+            priorityTray->show();
+        }
+
+        priorityTray->showMessage(
+            "Smart Fire Station — Incident urgent",
+            QString("%1 — %2 — %3 victime(s) • %4")
+                .arg(incident.getType()).arg(incident.getAddress())
+                .arg(incident.getVictims()).arg(incident.getCode()),
+            QSystemTrayIcon::Warning, 10000);
+    }
+
     void addIncident()
     {
         if (!validateForm())
@@ -1616,6 +1649,7 @@ private:
         } else if (source == SourceAlerte::Simulation) {
             arduinoTestStatus->setText("Oracle : incident enregistré. Réponse simulée : INCIDENT_OK.");
         }
+        notifyUrgentIncident(incident);
         reloadAfterWrite("L'ajout");
     }
 
@@ -1636,6 +1670,7 @@ private:
         if (!validateForm())
             return;
 
+        const bool wasUrgent = isUrgentActive(*incident);
         Incident updated = *incident;
         copyFormToIncident(updated);
 
@@ -1646,7 +1681,76 @@ private:
             return;
         }
 
+        if (!wasUrgent)
+            notifyUrgentIncident(updated);
         reloadAfterWrite("La modification");
+    }
+
+    void showArchives()
+    {
+        if (!loadIncidents())
+            return;
+
+        QDialog dialog(this);
+        dialog.setWindowTitle("Archives des incidents");
+        dialog.resize(760, 420);
+
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *empty = new QLabel("Aucun incident archivé.", &dialog);
+        auto *archives = new QTableWidget(0, 6, &dialog);
+        archives->setHorizontalHeaderLabels(
+            {"Code", "Type", "Adresse", "Gravité", "Victimes", "Action"});
+        archives->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        archives->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+        archives->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+        layout->addWidget(empty);
+        layout->addWidget(archives);
+
+        for (const Incident &incident : incidents) {
+            if (!incident.getArchived())
+                continue;
+
+            const int row = archives->rowCount();
+            archives->insertRow(row);
+            archives->setItem(row, 0, new QTableWidgetItem(incident.getCode()));
+            archives->setItem(row, 1, new QTableWidgetItem(incident.getType()));
+            archives->setItem(row, 2, new QTableWidgetItem(incident.getAddress()));
+            archives->setItem(row, 3, new QTableWidgetItem(incident.getGravity()));
+            archives->setItem(row, 4, new QTableWidgetItem(QString::number(incident.getVictims())));
+
+            auto *restore = new QPushButton("Restaurer", archives);
+            archives->setCellWidget(row, 5, restore);
+            connect(restore, &QPushButton::clicked, &dialog,
+                    [this, &dialog, archives, empty, restore, id = incident.getId()] {
+                bool ok = false;
+                const QString statut = QInputDialog::getItem(
+                    &dialog, "Restaurer l’incident", "Statut après restauration :",
+                    QStringList{"Signalé", "En cours", "Terminé"}, 0, false, &ok);
+                if (!ok)
+                    return;
+
+                QString erreur;
+                if (!Incident::restaurer(id, statut, erreur)) {
+                    QMessageBox::warning(&dialog, "Restauration impossible", erreur);
+                    return;
+                }
+
+                for (int i = 0; i < archives->rowCount(); ++i) {
+                    if (archives->cellWidget(i, 5) == restore) {
+                        archives->removeRow(i);
+                        break;
+                    }
+                }
+                empty->setVisible(archives->rowCount() == 0);
+                reloadAfterWrite("La restauration");
+            });
+        }
+
+        empty->setVisible(archives->rowCount() == 0);
+        auto *close = new QPushButton("Fermer", &dialog);
+        layout->addWidget(close);
+        connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
+        dialog.exec();
     }
 
     void archiveIncident()
@@ -1967,9 +2071,7 @@ private:
 
         for (const Incident &incident : incidents) {
             if (
-                !incident.getArchived() &&
-                incident.getStatus() != "Terminé" &&
-                calculatePriority(incident) == "Urgente"
+                isUrgentActive(incident)
                 ) {
                 urgent.push_back(&incident);
             }
