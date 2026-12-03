@@ -11,6 +11,21 @@ class QTableWidget;
 namespace VehiculesDetail {
 inline const QString FMT("dd/MM/yyyy");
 
+inline bool matriculeValide(const QString &m)
+{
+    const int pos = m.indexOf("TU");
+    if (pos <= 0 || pos + 2 >= m.size())
+        return false;
+
+    for (int i = 0; i < m.size(); ++i) {
+        if (i == pos || i == pos + 1)
+            continue;
+        if (m[i] < '0' || m[i] > '9')
+            return false;
+    }
+    return true;
+}
+
 // Une seule definition des colonnes pour eviter les nombres comme item(ligne, 5).
 // L'ordre correspond aux titres dans creerListeVehicules().
 enum ColonneVehicule {

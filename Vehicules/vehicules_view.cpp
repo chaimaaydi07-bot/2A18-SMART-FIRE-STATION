@@ -2,6 +2,7 @@
 #include "vehicules.h"
 #include "vehicules_utils.h"
 #include "vehiculerepository.h"
+#include "cartevehicules.h"
 #include <QRegularExpressionValidator>
 
 
@@ -100,7 +101,7 @@ static void surlignerHover(QPainter *p, const QRect &r, int row)
 static QColor couleurBadge(const QString &t)
 {
     if (t == "Hors service" || t == "Suppression" || t == "Critique")  return QColor("#c62828");
-    if (t == "En maintenance" || t == "Alerte" || t == "À surveiller") return QColor("#ef6c00");
+    if (t == "En maintenance" || t == "À surveiller") return QColor("#ef6c00");
     if (t == "En mission" || t == "Modification")                      return QColor("#1565c0");
     if (t == "Planification")                                          return QColor("#6a1b9a");
     if (t == "Export")                                                 return QColor("#00838f");
@@ -617,19 +618,17 @@ static void afficherStatistiques(QWidget *parent, QTableWidget *tableauVehicules
 {
     QDate today = QDate::currentDate();
 
-    int total = 0, dispo = 0, hs = 0, enAlerte = 0, sommeSante = 0;
+    int total = 0, dispo = 0, hs = 0, sommeSante = 0;
     int nbEtat[4]  = {0, 0, 0, 0};   // Disponible, En mission, En maintenance, Hors service
     int nbSante[3] = {0, 0, 0};      // Bon, À surveiller, Critique
     QMap<QString, int> parType;
 
     for (int r = 0; r < tableauVehicules->rowCount(); r++) {
-        if (!tableauVehicules->item(r, ColEtat) || !tableauVehicules->item(r, ColCarburant) || !tableauVehicules->item(r, ColSeuilCarburant)
+        if (!tableauVehicules->item(r, ColEtat)
             || !tableauVehicules->item(r, ColDateAchat) || !tableauVehicules->item(r, ColDernierEntretien) || !tableauVehicules->item(r, ColProchainEntretien))
             continue;
         total++;
         QString typ = tableauVehicules->item(r, ColType)->text();
-        int q = tableauVehicules->item(r, ColCarburant)->text().toInt();
-        int s = tableauVehicules->item(r, ColSeuilCarburant)->text().toInt();
         QString e = tableauVehicules->item(r, ColEtat)->text();
         QDate da = QDate::fromString(tableauVehicules->item(r, ColDateAchat)->text(), FMT);
         QDate dm = QDate::fromString(tableauVehicules->item(r, ColDernierEntretien)->text(), FMT);
@@ -640,7 +639,6 @@ static void afficherStatistiques(QWidget *parent, QTableWidget *tableauVehicules
         else if (e == "En mission")      nbEtat[1]++;
         else if (e == "En maintenance")  nbEtat[2]++;
         else if (e == "Hors service")    { nbEtat[3]++; hs++; }
-        if (e == "Hors service" || q < s) enAlerte++;
 
         int sc = scoreSante(e, da, dm, pm);
         sommeSante += sc;
@@ -745,7 +743,6 @@ static void afficherStatistiques(QWidget *parent, QTableWidget *tableauVehicules
     kpis->addWidget(kpi(QString::number(tauxDispo, 'f', 1) + " %", "Taux de disponibilité", "✅", "#22A559", "#DCFCE7"), 1);
     kpis->addWidget(kpi(QString::number(tauxHs, 'f', 1) + " %", "Taux hors service", "❌", "#777984", "#fbf7f8"), 1);
     kpis->addWidget(kpi(QString::number(santeMoy) + " %", "Santé moyenne du parc", "❤️", "#b51c2a", "#ffe5e7"), 1);
-    kpis->addWidget(kpi(QString::number(enAlerte), "Véhicules en alerte", "🚨", "#b51c2a", "#ffe5e7"), 1);
     iv->addLayout(kpis);
 
     DonutWidget *donut = new DonutWidget;
@@ -856,16 +853,6 @@ void vehicules::appliquerStyle()
     setStyleSheet(R"QSS(
         QWidget {font-family:'Segoe UI', Arial, sans-serif;font-size:13px;color:#302934;}
         QLabel {background:transparent;border:none;}
-        QWidget#vehicleNotifications{background:transparent;}
-        QFrame#vehicleWarning{background:#fff5f4;border:2px solid #f2c7c2;border-radius:14px;}
-        QFrame#vehicleInfo{background:#f3f8fd;border:2px solid #c9dcf2;border-radius:14px;}
-        QLabel#notificationTitle{color:#b51c2a;font-weight:700;font-size:14px;}
-        QFrame#vehicleInfo QLabel#notificationTitle{color:#1f4f8a;}
-        QLabel#notificationDetail{color:#777984;font-size:12px;}
-        QPushButton#notificationAction{color:white;background:#b51c2a;border:2px solid #8f1420;border-radius:10px;padding:8px 14px;font-weight:700;}
-        QPushButton#notificationAction:hover{background:#cf2635;}
-        QFrame#vehicleInfo QPushButton#notificationAction{color:#1f4f8a;background:white;border:2px solid #9dbde3;}
-        QFrame#vehicleInfo QPushButton#notificationAction:hover{background:#e8f1fb;}
         QToolTip{background:#302934;color:white;border:none;padding:6px 10px;border-radius:6px;}
         QMainWindow, QWidget#pageBg{background:#f4f2ef;}
         QScrollArea{background:#f4f2ef;border:none;}
@@ -975,7 +962,7 @@ vehicules::vehicules(QWidget *parent)
     contentLayout->addWidget(creerEntete());
     QWidget *liste = creerListeVehicules();
     contentLayout->addWidget(liste, 1);
-    contentLayout->addWidget(creerNotifications());
+    contentLayout->addWidget(creerCarteLocalisation());
 
     chargerDepuisBase();
     apparition(liste, 250);
@@ -988,6 +975,7 @@ void vehicules::creerChampsFormulaire()
     champMatricule = new QLineEdit(this);
     champMatricule->setObjectName("vehicleMatricule");
     champMatricule->setMaxLength(20);
+    champMatricule->setValidator(new QRegularExpressionValidator(QRegularExpression("[0-9]+TU[0-9]+"), champMatricule));
     type = new QComboBox(this);
     type->setObjectName("vehicleType");
     type->addItems({"Sélectionner un type", "Incendie", "Ambulance", "Commandement", "Secours médical", "Intervention technique"});
@@ -1014,9 +1002,20 @@ void vehicules::creerChampsFormulaire()
     dateProchainEntretien = new QDateEdit(QDate::currentDate().addMonths(6), this);
     dateProchainEntretien->setCalendarPopup(true);
     dateProchainEntretien->setDisplayFormat(FMT);
-    dateProchainEntretien->setMinimumDate(dateDernierEntretien->date().addDays(1));
+    for (auto *date : {dateAchat, dateDernierEntretien, dateProchainEntretien}) {
+        date->setDateRange(QDate(1900, 1, 1), QDate(2100, 12, 31));
+        date->setKeyboardTracking(false);
+        date->setToolTip("Format : jj/mm/aaaa ; année entre 1900 et 2100.");
+    }
+    dateProchainEntretien->setMinimumDate(qMin(dateDernierEntretien->date().addDays(1), QDate(2100, 12, 31)));
     connect(dateDernierEntretien, &QDateEdit::dateChanged, this, [=](const QDate &d) {
-        dateProchainEntretien->setMinimumDate(d.addDays(1));
+        if (d <= QDate(1900, 1, 1)) {
+            dateProchainEntretien->setMinimumDate(QDate(1900, 1, 1));
+            dateProchainEntretien->setDate(QDate(1900, 1, 1));
+            return;
+        }
+        dateProchainEntretien->setMinimumDate(qMin(d.addDays(1), QDate(2100, 12, 31)));
+        dateProchainEntretien->setDate(d.addMonths(6));
     });
     remarques = new QLineEdit(this);
     champKilometrage = new QLineEdit("0", this);
@@ -1102,7 +1101,6 @@ QWidget *vehicules::creerListeVehicules()
     tableLayout->addLayout(tableHead);
 
     QAction *actPdf = new QAction("Exporter en PDF", this);
-    QAction *actAlerts = new QAction("Alertes", this);
     QAction *actMaint = new QAction("Maintenance prédictive", this);
 
     tableauVehicules = new QTableWidget(0, NombreColonnes);
@@ -1184,7 +1182,6 @@ QWidget *vehicules::creerListeVehicules()
     connect(tableauVehicules, &QWidget::customContextMenuRequested, this, [=](const QPoint &pos) {
         QMenu menu(this);
         menu.addAction(actPdf);
-        menu.addAction(actAlerts);
         menu.addAction(actMaint);
         menu.exec(tableauVehicules->mapToGlobal(pos));
     });
@@ -1193,7 +1190,6 @@ QWidget *vehicules::creerListeVehicules()
     connect(champRecherche, &QLineEdit::textChanged, this, &vehicules::rechercher);
     connect(filtreType, &QComboBox::currentIndexChanged, this, &vehicules::rechercher);
     connect(choixTri, &QComboBox::currentIndexChanged, this, &vehicules::trier);
-    connect(actAlerts, &QAction::triggered, this, [this]() { afficherAlertes(true); });
     connect(actMaint, &QAction::triggered, this, [this]() { afficherMaintenancePredictive(); });
     connect(actPdf, &QAction::triggered, this, [=]() {
         QString file = QFileDialog::getSaveFileName(this, "Exporter en PDF", QDir::homePath() + "/Documents/vehicules.pdf", "PDF (*.pdf)");
@@ -1220,26 +1216,156 @@ QWidget *vehicules::creerListeVehicules()
     return tableCard;
 }
 
-QWidget *vehicules::creerNotifications()
+QWidget *vehicules::creerCarteLocalisation()
 {
-    // Notifications individuelles, comme sur la page Personnel.
-    QWidget *notifications = new QWidget;
-    notifications->setObjectName("vehicleNotifications");
-    QVBoxLayout *notificationsLayout = new QVBoxLayout(notifications);
-    notificationsLayout->setContentsMargins(0, 0, 0, 0);
-    notificationsLayout->setSpacing(8);
-    alertesRecentesLayout = new QVBoxLayout;
-    alertesRecentesLayout->setContentsMargins(0, 0, 0, 0);
-    alertesRecentesLayout->setSpacing(8);
-    notificationsLayout->addLayout(alertesRecentesLayout);
-    QPushButton *viewAllAlerts = new QPushButton("Voir toutes les alertes ›");
-    viewAllAlerts->setObjectName("statsButton");
-    viewAllAlerts->setCursor(Qt::PointingHandCursor);
-    notificationsLayout->addWidget(viewAllAlerts, 0, Qt::AlignRight);
+    auto *card = creerCarte();
+    auto *layout = new QVBoxLayout(card);
+    layout->setContentsMargins(18, 16, 18, 16);
+    layout->addWidget(creerTitreCarte("Localisation des véhicules — Tunisie"));
+    auto *help = new QLabel("Les positions enregistrées de tous les véhicules sont affichées avec leur ID et matricule. Pour modifier une position, sélectionnez le véhicule puis cliquez sur la carte.");
+    help->setWordWrap(true);
+    layout->addWidget(help);
+    resumeLocalisations = new QLabel;
+    resumeLocalisations->setObjectName("mapFleetSummary");
+    resumeLocalisations->setWordWrap(true);
+    layout->addWidget(resumeLocalisations);
+    auto *tools = new QHBoxLayout;
+    auto *reference = new QLineEdit;
+    reference->setObjectName("mapVehicleReference");
+    reference->setPlaceholderText("ID ou matricule exact du véhicule");
+    reference->setMaxLength(20);
+    auto *show = new QPushButton("Afficher le véhicule");
+    show->setObjectName("secondaryButton");
+    auto *save = new QPushButton("Enregistrer la position");
+    save->setObjectName("primaryButton");
+    save->setEnabled(false);
+    tools->addWidget(reference, 1); tools->addWidget(show); tools->addWidget(save);
+    layout->addLayout(tools);
+    auto *status = new QLabel("Aucun véhicule sélectionné.");
+    status->setObjectName("mapVehicleStatus");
+    status->setWordWrap(true);
+    layout->addWidget(status);
+    auto *map = new CarteVehicules;
+    carteLocalisation = map;
+    map->setObjectName("vehicleMap");
+    layout->addWidget(map);
+    auto *navigation = new QHBoxLayout;
+    auto *plus = new QPushButton("Zoom +");
+    auto *minus = new QPushButton("Zoom −");
+    auto *reset = new QPushButton("Vue Tunisie");
+    auto *all = new QPushButton("Tous les véhicules");
+    auto *retry = new QPushButton("Réessayer le chargement");
+    for (auto *button : {plus, minus, reset, all, retry}) {
+        button->setObjectName("statsButton"); navigation->addWidget(button);
+    }
+    navigation->addStretch();
+    auto *credit = new QLabel("© <a href='https://www.openstreetmap.org/copyright'>OpenStreetMap</a> contributors");
+    credit->setOpenExternalLinks(true);
+    navigation->addWidget(credit);
+    layout->addLayout(navigation);
+    connect(plus, &QPushButton::clicked, map, [map] { map->zoomer(1); });
+    connect(minus, &QPushButton::clicked, map, [map] { map->zoomer(-1); });
+    connect(reset, &QPushButton::clicked, map, [map] { map->tunisie(); });
+    connect(all, &QPushButton::clicked, map, [map] { map->afficherTous(); });
+    connect(retry, &QPushButton::clicked, map, [map] { map->reessayer(); });
 
+    auto select = [this, reference, status, map, save] {
+        const QString value = reference->text().trimmed();
+        save->setEnabled(false);
+        map->setProperty("selectedId", QString());
+        map->effacerPosition();
+        int found = -1;
+        for (int r = 0; r < tableauVehicules->rowCount(); ++r) {
+            if (!ligneVehiculeComplete(tableauVehicules, r)) continue;
+            if (value.isEmpty() || (tableauVehicules->item(r, ColId)->text() != value
+                && tableauVehicules->item(r, ColMatricule)->text().compare(value, Qt::CaseInsensitive) != 0)) continue;
+            if (found >= 0) {
+                status->setText("Référence ambiguë : utilisez le matricule exact du véhicule.");
+                return;
+            }
+            found = r;
+        }
+        save->setEnabled(false);
+        map->setProperty("selectedId", QString());
+        map->effacerPosition();
+        if (found < 0) { status->setText("Véhicule introuvable. Vérifiez son ID ou son matricule."); return; }
+        const QString id = tableauVehicules->item(found, ColId)->text();
+        const QString plate = tableauVehicules->item(found, ColMatricule)->text();
+        const QString location = tableauVehicules->item(found, ColLocalisation)->text();
+        map->setProperty("selectedId", id);
+        map->setProperty("vehicleLabel", "ID " + id + " · " + plate);
+        double latitude = 0, longitude = 0;
+        if (CarteVehicules::lireCoordonnees(location, latitude, longitude)) {
+            map->afficherPosition(latitude, longitude);
+            map->effacerPosition(); // Saved positions are already drawn in the fleet layer.
+        } else map->tunisie();
+        status->setText(map->property("vehicleLabel").toString() + " — Localisation actuelle : "
+                        + (location.isEmpty() ? "non renseignée" : location) + ". Cliquez sur la carte pour la modifier.");
+        selectionnerVehicule(id);
+    };
+    connect(show, &QPushButton::clicked, this, select);
+    connect(reference, &QLineEdit::returnPressed, this, select);
+    connect(reference, &QLineEdit::textChanged, map, [map, save, status] {
+        map->setProperty("selectedId", QString()); map->effacerPosition(); save->setEnabled(false);
+        status->setText("Affichez le véhicule pour choisir sa position.");
+    });
+    map->positionChoisie = [map, save, status](double latitude, double longitude) {
+        if (map->property("selectedId").toString().isEmpty()) {
+            map->effacerPosition();
+            status->setText("Sélectionnez d'abord un véhicule avec son ID ou son matricule."); return;
+        }
+        map->setProperty("latitude", latitude); map->setProperty("longitude", longitude);
+        save->setEnabled(true);
+        status->setText(map->property("vehicleLabel").toString() + " — Nouvelle position : "
+                        + QString::number(latitude, 'f', 6) + ", " + QString::number(longitude, 'f', 6)
+                        + " (à enregistrer)");
+    };
+    connect(save, &QPushButton::clicked, this, [this, map, save, status] {
+        const QString id = map->property("selectedId").toString();
+        if (id.isEmpty() || !save->isEnabled()) return;
+        QString error;
+        if (!VehiculeRepository::localiser(id, map->property("latitude").toDouble(),
+                                          map->property("longitude").toDouble(), error)) {
+            QMessageBox::warning(this, "Localisation non enregistrée", error); return;
+        }
+        save->setEnabled(false);
+        const bool refreshed = chargerDepuisBase();
+        if (refreshed) map->effacerPosition();
+        selectionnerVehicule(id);
+        status->setText(map->property("vehicleLabel").toString() + (refreshed
+            ? " — Position enregistrée dans Oracle."
+            : " — Position enregistrée dans Oracle, mais la liste n'a pas pu être actualisée."));
+    });
+    return card;
+}
 
-    connect(viewAllAlerts, &QPushButton::clicked, this, [this]() { afficherAlertes(true); });
-    return notifications;
+void vehicules::majLocalisationsCarte()
+{
+    if (!carteLocalisation) return;
+    QVector<CarteVehicules::PositionVehicule> positions;
+    int sansCoordonnees = 0;
+    // Include the full fleet, independently of search and type filters.
+    for (int r = 0; r < tableauVehicules->rowCount(); ++r) {
+        if (!ligneVehiculeComplete(tableauVehicules, r)) continue;
+        double latitude = 0, longitude = 0;
+        if (!CarteVehicules::lireCoordonnees(tableauVehicules->item(r, ColLocalisation)->text(), latitude, longitude)) {
+            ++sansCoordonnees;
+            continue;
+        }
+        positions.append({tableauVehicules->item(r, ColId)->text(),
+                          tableauVehicules->item(r, ColMatricule)->text(), latitude, longitude});
+    }
+    carteLocalisation->definirVehicules(positions);
+    if (resumeLocalisations) {
+        resumeLocalisations->setText(QString("%1 véhicule(s) sur la carte · %2 sans coordonnées valides. "
+            "Rouge : position enregistrée · Bleu : véhicule sélectionné · Orange : position choisie. "
+            "Renseignez une position sur la carte pour les véhicules manquants.")
+            .arg(positions.size()).arg(sansCoordonnees));
+    }
+    if (!carteLocalisation->property("fleetLoaded").toBool()) {
+        carteLocalisation->afficherTous();
+        carteLocalisation->setProperty("fleetLoaded", true);
+    }
 }
 
 void vehicules::ouvrirFormulaireVehicule(bool edition, int ligne)
@@ -1284,7 +1410,7 @@ void vehicules::ouvrirFormulaireVehicule(bool edition, int ligne)
     grid->setHorizontalSpacing(14);
     grid->setVerticalSpacing(10);
 
-    auto field = [](const QString &label, QWidget *editor) {
+    auto field = [](const QString &label, QWidget *editor, QLabel *erreur = nullptr) {
         QWidget *box = new QWidget;
         QVBoxLayout *l = new QVBoxLayout(box);
         l->setContentsMargins(0, 0, 0, 0);
@@ -1293,12 +1419,15 @@ void vehicules::ouvrirFormulaireVehicule(bool edition, int ligne)
         lb->setObjectName("fieldLabel");
         l->addWidget(lb);
         l->addWidget(editor);
+        if (erreur)
+            l->addWidget(erreur);
         return box;
     };
 
     QLineEdit *dlgNom = new QLineEdit;
-    dlgNom->setPlaceholderText("Ex : VSAV-01");
+    dlgNom->setPlaceholderText("Ex : 123TU1234");
     dlgNom->setMaxLength(20);
+    dlgNom->setToolTip("Des chiffres avant et après TU en majuscules (ex. : 123TU1234).");
     QComboBox *dlgType = new QComboBox;
     dlgType->addItems({"Sélectionner un type", "Incendie", "Ambulance", "Commandement",
                        "Secours médical", "Intervention technique"});
@@ -1316,8 +1445,8 @@ void vehicules::ouvrirFormulaireVehicule(bool edition, int ligne)
     dlgSeuil->setValue(25);
     QComboBox *dlgEtat = new QComboBox;
     dlgEtat->addItems({"Disponible", "En mission", "En maintenance", "Hors service"});
-    QLineEdit *dlgLocalisation = new QLineEdit;
-    dlgLocalisation->setMaxLength(100);
+    const QString localisationExistante = edition
+        ? tableauVehicules->item(ligne, ColLocalisation)->text() : QString();
     QLineEdit *dlgKilometrage = new QLineEdit("0");
     dlgKilometrage->setValidator(new QRegularExpressionValidator(QRegularExpression("[0-9]{1,10}"), dlgKilometrage));
     QComboBox *dlgDisponibilite = new QComboBox;
@@ -1334,13 +1463,11 @@ void vehicules::ouvrirFormulaireVehicule(bool edition, int ligne)
     dlgProchaine->setMinimumDate(dlgDerniere->date().addDays(1));
     QTextEdit *dlgRemarques = new QTextEdit;
     dlgRemarques->setFixedHeight(76);
-    connect(dlgDerniere, &QDateEdit::dateChanged, &dlg, [=](const QDate &d) {
-        dlgProchaine->setMinimumDate(d.addDays(1));
-    });
-
     const QDate dateVide(1900, 1, 1);
     for (auto *date : {dlgAchat, dlgDerniere, dlgProchaine}) {
-        date->setMinimumDate(dateVide);
+        date->setDateRange(dateVide, QDate(2100, 12, 31));
+        date->setKeyboardTracking(false);
+        date->setToolTip("Format : jj/mm/aaaa ; année entre 1900 et 2100.");
         date->setSpecialValueText("Non renseignée");
     }
     if (edition) {
@@ -1351,7 +1478,6 @@ void vehicules::ouvrirFormulaireVehicule(bool edition, int ligne)
         dlgSeuil->setValue(tableauVehicules->item(ligne, ColSeuilCarburant)->text().toInt());
         if (dlgEtat->findText(tableauVehicules->item(ligne, ColEtat)->text()) < 0) dlgEtat->addItem(tableauVehicules->item(ligne, ColEtat)->text());
         dlgEtat->setCurrentText(tableauVehicules->item(ligne, ColEtat)->text());
-        dlgLocalisation->setText(tableauVehicules->item(ligne, ColLocalisation)->text());
         QDate d1 = QDate::fromString(tableauVehicules->item(ligne, ColDateAchat)->text(), FMT);
         QDate d2 = QDate::fromString(tableauVehicules->item(ligne, ColDernierEntretien)->text(), FMT);
         QDate d3 = QDate::fromString(tableauVehicules->item(ligne, ColProchainEntretien)->text(), FMT);
@@ -1368,18 +1494,96 @@ void vehicules::ouvrirFormulaireVehicule(bool edition, int ligne)
         dlgRemarques->setPlainText(tableauVehicules->item(ligne, ColRemarques)->text());
     }
 
-    grid->addWidget(field("Matricule / Nom du véhicule *", dlgNom), 0, 0);
+    // Connecter apres le chargement pour conserver une prochaine date personnalisee.
+    if (dlgDerniere->date() > dateVide && dlgProchaine->date() > dateVide)
+        dlgProchaine->setMinimumDate(qMin(dlgDerniere->date().addDays(1), QDate(2100, 12, 31)));
+    connect(dlgDerniere, &QDateEdit::dateChanged, &dlg, [=](const QDate &d) {
+        if (d <= dateVide) {
+            dlgProchaine->setMinimumDate(dateVide);
+            dlgProchaine->setDate(dateVide);
+            return;
+        }
+        dlgProchaine->setMinimumDate(qMin(d.addDays(1), QDate(2100, 12, 31)));
+        dlgProchaine->setDate(d.addMonths(6));
+    });
+    dlgProchaine->setToolTip("Calculée à six mois après la dernière maintenance. Vous pouvez choisir une autre date après celle-ci.");
+
+    auto creerErreur = []() {
+        QLabel *label = new QLabel;
+        label->setWordWrap(true);
+        label->setStyleSheet("color: #c62828; font-size: 12px;");
+        label->hide();
+        return label;
+    };
+    QLabel *erreurMatricule = creerErreur();
+    QLabel *erreurAchat = creerErreur();
+    QLabel *erreurDerniere = creerErreur();
+    QLabel *erreurProchaine = creerErreur();
+    auto afficherErreur = [](QWidget *champ, QLabel *label, const QString &message) {
+        label->setText(message);
+        label->setVisible(!message.isEmpty());
+        champ->setProperty("erreur", !message.isEmpty());
+        champ->style()->unpolish(champ);
+        champ->style()->polish(champ);
+        champ->update();
+    };
+    connect(dlgNom, &QLineEdit::textEdited, &dlg, [=](const QString &texte) {
+        afficherErreur(dlgNom, erreurMatricule, matriculeValide(texte.trimmed()) ? QString()
+            : "Matricule invalide : chiffres + TU + chiffres (ex. : 123TU1234).");
+    });
+
+    // Lire le texte en cours de frappe, meme avant la validation de QDateEdit.
+    auto verifierDates = [=]() {
+        auto lireDate = [=](QDateEdit *champ, QLabel *label) {
+            if (champ->text() == champ->specialValueText()) {
+                afficherErreur(champ, label, QString());
+                return QDate();
+            }
+            const QString texte = champ->text();
+            const QDate date = QDate::fromString(texte, FMT);
+            const bool valide = date.isValid() && date.toString(FMT) == texte
+                                && date >= dateVide && date <= QDate(2100, 12, 31);
+            afficherErreur(champ, label, valide ? QString()
+                : "Date invalide : jj/mm/aaaa, jour 01–31, mois 01–12, année 1900–2100.");
+            return valide ? date : QDate();
+        };
+        const QDate achat = lireDate(dlgAchat, erreurAchat);
+        const QDate derniere = lireDate(dlgDerniere, erreurDerniere);
+        const QDate prochaine = lireDate(dlgProchaine, erreurProchaine);
+        if (achat.isValid() && derniere.isValid() && derniere <= achat)
+            afficherErreur(dlgDerniere, erreurDerniere, "La dernière maintenance doit être après la date d'achat.");
+        if (derniere.isValid() && prochaine.isValid() && prochaine <= derniere)
+            afficherErreur(dlgProchaine, erreurProchaine, "La prochaine maintenance doit être après la dernière.");
+    };
+    const QVector<QPair<QDateEdit *, QLabel *>> champsDates = {
+        {dlgAchat, erreurAchat}, {dlgDerniere, erreurDerniere}, {dlgProchaine, erreurProchaine}
+    };
+    for (const auto &champ : champsDates) {
+        QDateEdit *date = champ.first;
+        QLabel *label = champ.second;
+        if (QLineEdit *saisie = date->findChild<QLineEdit *>()) {
+            connect(saisie, &QLineEdit::textEdited, &dlg, [=](const QString &) { verifierDates(); });
+            connect(saisie, &QLineEdit::inputRejected, &dlg, [=]() {
+                afficherErreur(date, label, date == dlgProchaine
+                    ? "Date refusée : jj/mm/aaaa (1900–2100), après la dernière maintenance."
+                    : "Date refusée : jour valide, mois 01–12, année 1900–2100 (jj/mm/aaaa).");
+            });
+        }
+        connect(date, &QDateEdit::dateChanged, &dlg, [=](const QDate &) { verifierDates(); });
+        connect(date, &QDateEdit::editingFinished, &dlg, verifierDates);
+    }
+
+    grid->addWidget(field("Matricule *", dlgNom, erreurMatricule), 0, 0);
     grid->addWidget(field("Type *", dlgType), 0, 1);
     grid->addWidget(field("Marque", dlgMarque), 1, 0);
     grid->addWidget(field("Modèle", dlgModele), 1, 1);
     grid->addWidget(field("Carburant (%)", dlgCarburant), 2, 0);
     grid->addWidget(field("Carburant minimum (%)", dlgSeuil), 2, 1);
     grid->addWidget(field("État", dlgEtat), 3, 0);
-    grid->addWidget(field("Localisation", dlgLocalisation), 3, 1);
-    grid->addWidget(field("Date d'achat", dlgAchat), 4, 0);
-    grid->addWidget(field("Dernière maintenance", dlgDerniere), 4, 1);
-    grid->addWidget(field("Prochaine maintenance", dlgProchaine), 5, 0);
-    grid->addWidget(field("Remarques", dlgRemarques), 5, 1);
+    grid->addWidget(field("Date d'achat", dlgAchat, erreurAchat), 3, 1);
+    grid->addWidget(field("Dernière date d'achat", dlgDerniere, erreurDerniere), 4, 0);
+    grid->addWidget(field("Prochaine date d'achat", dlgProchaine, erreurProchaine), 4, 1);
+    grid->addWidget(field("Remarques", dlgRemarques), 5, 0, 1, 2);
     grid->addWidget(field("Kilométrage (km)", dlgKilometrage), 6, 0);
     grid->addWidget(field("Disponibilité", dlgDisponibilite), 6, 1);
     grid->setColumnStretch(0, 1);
@@ -1399,12 +1603,25 @@ void vehicules::ouvrirFormulaireVehicule(bool edition, int ligne)
     connect(cancel, &QPushButton::clicked, &dlg, &QDialog::reject);
     connect(save, &QPushButton::clicked, &dlg, [&]() {
         qInfo() << "[Vehicules] Save button clicked" << (edition ? "edit" : "add");
-        bool okNom = !dlgNom->text().trimmed().isEmpty();
+        bool okNom = matriculeValide(dlgNom->text().trimmed());
         bool okType = dlgType->currentIndex() != 0;
         marquerErreur(dlgNom, !okNom);
         marquerErreur(dlgType, !okType);
-        if (!okNom || !okType) {
-            toast(this, "Le nom et le type sont obligatoires", "#c62828");
+        if (!okNom) {
+            toast(this, "Matricule invalide : utilisez le format 123TU1234 (chiffres avant et après TU)", "#c62828");
+            dlgNom->setFocus();
+            return;
+        }
+        if (!okType) {
+            toast(this, "Le type est obligatoire", "#c62828");
+            return;
+        }
+        const bool derniereInvalide = dlgAchat->date() > dateVide && dlgDerniere->date() > dateVide
+                                      && dlgDerniere->date() <= dlgAchat->date();
+        marquerErreur(dlgDerniere, derniereInvalide);
+        if (derniereInvalide) {
+            toast(this, "La dernière maintenance doit être après la date d'achat", "#c62828");
+            dlgDerniere->setFocus();
             return;
         }
         if (dlgProchaine->date() > dateVide && dlgDerniere->date() > dateVide && dlgProchaine->date() <= dlgDerniere->date()) {
@@ -1422,7 +1639,7 @@ void vehicules::ouvrirFormulaireVehicule(bool edition, int ligne)
         seuil->setValue(dlgSeuil->value());
         if (etat->findText(dlgEtat->currentText()) < 0) etat->addItem(dlgEtat->currentText());
         etat->setCurrentText(dlgEtat->currentText());
-        localisation->setText(dlgLocalisation->text());
+        localisation->setText(localisationExistante);
         for (auto *date : {dateAchat, dateDernierEntretien, dateProchainEntretien}) date->setMinimumDate(dateVide);
         dateAchat->setDate(dlgAchat->date());
         dateDernierEntretien->setDate(dlgDerniere->date());
@@ -1595,87 +1812,6 @@ void vehicules::afficherMaintenances()
     dlg.exec();
 }
 
-void vehicules::majTableauxDashboard()
-{
-    if (alertesRecentesLayout) {
-        while (QLayoutItem *item = alertesRecentesLayout->takeAt(0)) {
-            if (QWidget *w = item->widget()) w->deleteLater();
-            delete item;
-        }
-
-        struct Alert { QString title; QString detail; QString date; QString color; QString vehicleId; };
-        QVector<Alert> alerts;
-        QDate today = QDate::currentDate();
-        for (int r = 0; r < tableauVehicules->rowCount(); ++r) {
-            if (!ligneVehiculeComplete(tableauVehicules, r)) continue;
-            QString vehicleId = tableauVehicules->item(r, ColId)->text();
-            QString ref = vehicleId + "  " + tableauVehicules->item(r, ColMatricule)->text();
-            QString state = tableauVehicules->item(r, ColEtat)->text();
-            int q = tableauVehicules->item(r, ColCarburant)->text().toInt();
-            int s = tableauVehicules->item(r, ColSeuilCarburant)->text().toInt();
-            QDate pm = QDate::fromString(tableauVehicules->item(r, ColProchainEntretien)->text(), FMT);
-            if (q < s)
-                alerts.push_back({"Carburant faible", ref + QString(" - %1 % / minimum %2 %").arg(q).arg(s),
-                                  "État actuel", "#F59E0B", vehicleId});
-            if (state == "Hors service")
-                alerts.push_back({"Véhicule hors service", ref + " - intervention requise", "État actuel", "#b51c2a", vehicleId});
-            if (pm.isValid()) {
-                int d = int(today.daysTo(pm));
-                if (d < 0)
-                    alerts.push_back({"Maintenance en retard", ref + QString(" - retard de %1 jour(s)").arg(-d),
-                                      pm.toString(FMT), "#b51c2a", vehicleId});
-                else if (d <= 30)
-                    alerts.push_back({"Maintenance proche", ref + QString(" - dans %1 jour(s)").arg(d),
-                                      pm.toString(FMT), "#F59E0B", vehicleId});
-            }
-        }
-
-        int shown = 0;
-        for (const Alert &a : alerts) {
-            if (shown++ >= 5) break;
-            const bool information = a.title == "Maintenance proche";
-            QFrame *row = new QFrame;
-            row->setObjectName(information ? "vehicleInfo" : "vehicleWarning");
-            row->setMinimumHeight(60);
-            QHBoxLayout *rl = new QHBoxLayout(row);
-            rl->setContentsMargins(14, 9, 14, 9);
-            rl->setSpacing(10);
-            QLabel *icon = new QLabel;
-            icon->setPixmap(style()->standardIcon(information ? QStyle::SP_MessageBoxInformation
-                                                              : QStyle::SP_MessageBoxWarning).pixmap(24, 24));
-            icon->setFixedSize(28, 28);
-            icon->setAlignment(Qt::AlignCenter);
-            rl->addWidget(icon);
-            QVBoxLayout *texts = new QVBoxLayout;
-            texts->setSpacing(2);
-            QLabel *title = new QLabel(a.title);
-            title->setObjectName("notificationTitle");
-            QLabel *detail = new QLabel(a.detail + (a.date == "État actuel" ? QString()
-                                                                            : " — Prévue le " + a.date));
-            detail->setObjectName("notificationDetail");
-            detail->setWordWrap(true);
-            texts->addWidget(title);
-            texts->addWidget(detail);
-            rl->addLayout(texts, 1);
-            QPushButton *view = new QPushButton("Voir ›");
-            view->setObjectName("notificationAction");
-            view->setCursor(Qt::PointingHandCursor);
-            view->setToolTip("Voir le véhicule " + a.vehicleId);
-            connect(view, &QPushButton::clicked, this, [this, id = a.vehicleId] {
-                const int row = trouverLigneParId(tableauVehicules, id);
-                if (row >= 0) afficherDetailsVehicule(row);
-            });
-            rl->addWidget(view);
-            alertesRecentesLayout->addWidget(row);
-        }
-        if (shown == 0) {
-            QLabel *empty = new QLabel("Aucune alerte récente.");
-            empty->setStyleSheet("color:#777984;");
-            alertesRecentesLayout->addWidget(empty);
-        }
-    }
-}
-
 // =====================================================================
 //  ACTIONS CRUD : creation des lignes, ajout, modification et suppression
 // =====================================================================
@@ -1827,223 +1963,12 @@ void vehicules::colorierLignes()
 }
 
 // =====================================================================
-//  MÉTIER 1 : alerte automatique unique (Carburant (%) OU état)
-//  Affichage local des alertes du tableau de bord
-// =====================================================================
-void vehicules::afficherAlertes(bool afficherSiVide)
-{
-    QDate today = QDate::currentDate();
-
-    struct AlertItem {
-        QString emoji;
-        QString titre;
-        QString vehicule;
-        QString description;
-        QString detail;
-        QString badge;
-        QString couleur;
-        bool critique = false;
-        bool carburant = false;
-    };
-
-    QVector<AlertItem> alertes;
-
-    for (int r = 0; r < tableauVehicules->rowCount(); r++) {
-        if (!tableauVehicules->item(r, ColMatricule) || !tableauVehicules->item(r, ColEtat) || !tableauVehicules->item(r, ColCarburant) || !tableauVehicules->item(r, ColSeuilCarburant))
-            continue;
-
-        QString ref = tableauVehicules->item(r, ColId)->text() + " — " + tableauVehicules->item(r, ColMatricule)->text();
-        QString e = tableauVehicules->item(r, ColEtat)->text();
-        QString loc = tableauVehicules->item(r, ColLocalisation) ? tableauVehicules->item(r, ColLocalisation)->text() : QString();
-        int q = tableauVehicules->item(r, ColCarburant)->text().toInt();
-        int s = tableauVehicules->item(r, ColSeuilCarburant)->text().toInt();
-
-        if (e == "Hors service") {
-            QString desc = "État : Hors service";
-            QString detail = loc.isEmpty() ? QString() : "Localisation : " + loc;
-            alertes.push_back({"❌", "Véhicule hors service", ref, desc, detail,
-                               "Critique", "#b51c2a", true, false});
-        }
-        if (q < s) {
-            QString desc = QString("Carburant : %1 % / minimum : %2 %").arg(q).arg(s);
-            QString detail = QString("Il manque %1 point(s) pour atteindre le seuil minimum.").arg(s - q);
-            alertes.push_back({"⛽", "Carburant faible", ref, desc, detail,
-                               "Attention", "#F59E0B", false, true});
-        }
-        if (tableauVehicules->item(r, ColProchainEntretien)) {
-            QDate pm = QDate::fromString(tableauVehicules->item(r, ColProchainEntretien)->text(), FMT);
-            if (pm.isValid()) {
-                int jours = int(today.daysTo(pm));
-                if (jours < 0) {
-                    QString desc = QString("Maintenance en retard de %1 jour(s)").arg(-jours);
-                    alertes.push_back({"📅", "Maintenance dépassée", ref, desc,
-                                       "Date prévue : " + pm.toString(FMT),
-                                       "Critique", "#b51c2a", true, false});
-                } else if (jours <= 30) {
-                    QString desc = QString("Maintenance prévue dans %1 jour(s)").arg(jours);
-                    alertes.push_back({"⚠️", "Maintenance proche", ref, desc,
-                                       "Date prévue : " + pm.toString(FMT),
-                                       "Attention", "#F59E0B", false, false});
-                }
-            }
-        }
-    }
-
-    int concernes = alertes.size();
-    if (concernes == 0) {
-        if (afficherSiVide)
-            toast(this, "✓  Aucune alerte pour le moment");
-        return;
-    }
-
-    int critiques = 0, carburant = 0;
-    for (const AlertItem &a : alertes) {
-        if (a.critique) critiques++;
-        if (a.carburant) carburant++;
-    }
-
-    if (!afficherSiVide)
-        return;
-
-    QDialog *dlg = new QDialog(this);
-    dlg->setAttribute(Qt::WA_DeleteOnClose);
-    dlg->setWindowTitle("Alertes des véhicules");
-    dlg->resize(760, qMin(720, 260 + int(alertes.size()) * 116));
-    dlg->setMinimumSize(680, 460);
-    dlg->setStyleSheet(R"QSS(
-        QDialog{background:#f4f2ef;}
-        QScrollArea{background:#f4f2ef;border:none;}
-        QWidget#alertsInner{background:#f4f2ef;}
-        QFrame#alertCard,QFrame#summaryCard{background:#FFFFFF;border:1px solid #e4e0da;border-radius:10px;}
-        QLabel{border:none;background:transparent;color:#302934;}
-        QLabel#alertTitle{font-size:26px;font-weight:700;color:#302934;}
-        QLabel#alertSubtitle{font-size:13px;color:#777984;}
-        QLabel#sectionTitle{font-size:15px;font-weight:700;color:#302934;}
-        QLabel#summaryValue{font-size:24px;font-weight:700;color:#302934;}
-        QLabel#summaryCaption{font-size:12px;color:#777984;}
-        QLabel#badge{border-radius:10px;padding:3px 10px;font-size:11px;font-weight:700;}
-        QPushButton#closeButton{background:#b51c2a;color:#FFFFFF;border:1px solid #b51c2a;border-radius:8px;padding:8px 18px;font-weight:700;}
-        QPushButton#closeButton:hover{background:#8f1420;}
-    )QSS");
-
-    QVBoxLayout *root = new QVBoxLayout(dlg);
-    root->setContentsMargins(0, 0, 0, 0);
-    root->setSpacing(0);
-
-    QScrollArea *scroll = new QScrollArea;
-    scroll->setWidgetResizable(true);
-    scroll->setFrameShape(QFrame::NoFrame);
-    QWidget *inner = new QWidget;
-    inner->setObjectName("alertsInner");
-    QVBoxLayout *iv = new QVBoxLayout(inner);
-    iv->setContentsMargins(24, 22, 24, 18);
-    iv->setSpacing(14);
-
-    QLabel *titre = new QLabel("Alertes des véhicules");
-    titre->setObjectName("alertTitle");
-    QLabel *sousTitre = new QLabel("Surveillance de l'état et de la maintenance de votre parc  •  " + today.toString(FMT));
-    sousTitre->setObjectName("alertSubtitle");
-    iv->addWidget(titre);
-    iv->addWidget(sousTitre);
-
-    auto summary = [](const QString &emoji, int value, const QString &caption) -> QFrame * {
-        QFrame *f = new QFrame;
-        f->setObjectName("summaryCard");
-        f->setMinimumHeight(92);
-        QHBoxLayout *l = new QHBoxLayout(f);
-        l->setContentsMargins(16, 12, 16, 12);
-        l->setSpacing(12);
-        QLabel *ico = new QLabel(emoji);
-        ico->setAlignment(Qt::AlignCenter);
-        ico->setFixedSize(42, 42);
-        ico->setStyleSheet("background:#ffe5e7;border-radius:21px;font-family:'Segoe UI Emoji';font-size:24px;");
-        l->addWidget(ico);
-        QVBoxLayout *txt = new QVBoxLayout;
-        txt->setSpacing(0);
-        QLabel *v = new QLabel(QString::number(value));
-        v->setObjectName("summaryValue");
-        QLabel *c = new QLabel(caption);
-        c->setObjectName("summaryCaption");
-        txt->addWidget(v);
-        txt->addWidget(c);
-        l->addLayout(txt, 1);
-        ombre(f);
-        return f;
-    };
-
-    QHBoxLayout *resume = new QHBoxLayout;
-    resume->setSpacing(14);
-    resume->addWidget(summary("🚨", concernes, "Véhicules en alerte"), 1);
-    resume->addWidget(summary("❌", critiques, "Alertes critiques"), 1);
-    resume->addWidget(summary("⛽", carburant, "Alertes carburant"), 1);
-    iv->addLayout(resume);
-
-    QLabel *section = new QLabel("Alertes actives");
-    section->setObjectName("sectionTitle");
-    iv->addWidget(section);
-
-    for (const AlertItem &a : alertes) {
-        QFrame *card = new QFrame;
-        card->setObjectName("alertCard");
-        QVBoxLayout *cl = new QVBoxLayout(card);
-        cl->setContentsMargins(16, 12, 16, 12);
-        cl->setSpacing(6);
-
-        QHBoxLayout *head = new QHBoxLayout;
-        QLabel *title = new QLabel(QString("<span style='font-family:Segoe UI Emoji;font-size:20px'>%1</span>&nbsp; <b>%2</b>")
-                                       .arg(a.emoji, a.titre.toHtmlEscaped()));
-        QLabel *badge = new QLabel(a.badge);
-        badge->setObjectName("badge");
-        badge->setStyleSheet(QString("QLabel#badge{background:%1;color:white;border-radius:10px;padding:3px 10px;font-size:11px;font-weight:700;}").arg(a.couleur));
-        head->addWidget(title);
-        head->addStretch();
-        head->addWidget(badge);
-        cl->addLayout(head);
-
-        QLabel *veh = new QLabel(a.vehicule.toHtmlEscaped());
-        veh->setStyleSheet("font-weight:700;color:#302934;");
-        QLabel *desc = new QLabel(a.description.toHtmlEscaped());
-        desc->setStyleSheet("color:#302934;");
-        cl->addWidget(veh);
-        cl->addWidget(desc);
-        if (!a.detail.isEmpty()) {
-            QLabel *det = new QLabel(a.detail.toHtmlEscaped());
-            det->setStyleSheet("color:#777984;font-size:12px;");
-            cl->addWidget(det);
-        }
-        ombre(card);
-        iv->addWidget(card);
-    }
-
-    scroll->setWidget(inner);
-    root->addWidget(scroll, 1);
-
-    QFrame *foot = new QFrame;
-    foot->setStyleSheet("QFrame{background:#FFFFFF;border-top:1px solid #e4e0da;}");
-    QHBoxLayout *fl = new QHBoxLayout(foot);
-    fl->setContentsMargins(24, 12, 24, 12);
-    fl->addStretch();
-
-    QPushButton *fermer = new QPushButton("Fermer");
-    fermer->setObjectName("closeButton");
-    fermer->setMinimumHeight(36);
-    fermer->setMinimumWidth(110);
-    connect(fermer, &QPushButton::clicked, dlg, &QDialog::accept);
-    fl->addWidget(fermer);
-    root->addWidget(foot);
-
-    fondu(dlg);
-    dlg->exec();
-}
-
-// =====================================================================
 //  Cartes statistiques + tableau de bord de l'accueil
 // =====================================================================
 void vehicules::majCartes()
 {
-    int total = 0, dispo = 0, maintenance = 0, mission = 0, hs = 0, alertes = 0, qteTotale = 0;
+    int total = 0, dispo = 0, maintenance = 0, mission = 0, hs = 0, qteTotale = 0;
     int nbEtat[4] = {0, 0, 0, 0};   // Disponible, En mission, En maintenance, Hors service
-    QStringList lignes;
     int minScore = 101;
     QString minNom, minInfo;
 
@@ -2054,7 +1979,6 @@ void vehicules::majCartes()
         QString nom = tableauVehicules->item(r, ColId)->text() + "  " + tableauVehicules->item(r, ColMatricule)->text();
         QString e = tableauVehicules->item(r, ColEtat)->text();
         int q = tableauVehicules->item(r, ColCarburant)->text().toInt();
-        int s = tableauVehicules->item(r, ColSeuilCarburant)->text().toInt();
         qteTotale += q;
 
         if (tableauVehicules->item(r, ColSante) && tableauVehicules->item(r, ColDateAchat) && tableauVehicules->item(r, ColDernierEntretien) && tableauVehicules->item(r, ColProchainEntretien)) {
@@ -2072,21 +1996,7 @@ void vehicules::majCartes()
         if (e == "Disponible")           { dispo++; nbEtat[0]++; }
         else if (e == "En mission")      { mission++; nbEtat[1]++; }
         else if (e == "En maintenance")  { maintenance++; nbEtat[2]++; }
-        else if (e == "Hors service")    nbEtat[3]++;
-
-        bool horsService = (e == "Hors service");
-        bool bas = q < s;
-        if (horsService) hs++;
-        if (horsService || bas) alertes++;
-
-        auto ligne = [&](const QString &icone, const QString &txt) {
-            if (lignes.size() < 6)
-                lignes << QString("<p style='margin:3px 0'>%1&nbsp; <b>%2</b> "
-                                  "<span style='color:#777'>— %3</span></p>")
-                              .arg(icone, nom.toHtmlEscaped(), txt);
-        };
-        if (horsService) ligne("🔴", "hors service");
-        if (bas)         ligne("🟠", QString("carburant faible (%1 / %2)").arg(q).arg(s));
+        else if (e == "Hors service")    { hs++; nbEtat[3]++; }
     }
 
     // les chiffres "roulent" de l'ancienne valeur vers la nouvelle
@@ -2115,18 +2025,11 @@ void vehicules::majCartes()
     set("val_dispo", dispo);
     set("val_maintenance", maintenance);
     set("val_hs", hs);
-    set("val_alert", alertes);
     // cartes de la page Accueil
     set("val_a_total", total);
     set("val_a_dispo", dispo);
     set("val_a_hs", hs);
-    set("val_a_alert", alertes);
     set("val_a_qte", qteTotale);
-
-    if (QPushButton *b = findChild<QPushButton *>("btnCloche"))
-        b->setText(QString("🔔  %1").arg(alertes));
-
-    majTableauxDashboard();
 
     // carte "priorité de maintenance"
     if (QFrame *card = findChild<QFrame *>("prioCard")) {
@@ -2146,17 +2049,6 @@ void vehicules::majCartes()
     majEtatVide(tableauVehicules);
     if (statusBar())
         statusBar()->hide();
-
-    // la cloche pulse tant qu'il y a des alertes
-    if (QPropertyAnimation *p = findChild<QPropertyAnimation *>("pulseCloche")) {
-        if (alertes > 0 && p->state() != QAbstractAnimation::Running)
-            p->start();
-        else if (alertes == 0 && p->state() == QAbstractAnimation::Running) {
-            p->stop();
-            p->setCurrentTime(0);
-        }
-    }
-
 }
 
 // =====================================================================
