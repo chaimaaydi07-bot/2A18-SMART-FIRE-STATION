@@ -18,6 +18,9 @@ public:
     static Retour desinscrire(int idFormation, int idAgent);
     // presence : -1 = inchangée, 0 = absent, 1 = présent ; resultat : "" = inchangé.
     static Retour marquer(int idFormation, int idAgent, int presence, const QString &resultat);
+    // Scénario Arduino : associer un badge à un agent, puis valider sa présence en base.
+    static Retour associerBadge(int idAgent, const QString &badge);
+    static Retour marquerPresenceParBadge(int idFormation, const QString &badge);
     // Intitulé de la formation en conflit avec celle-ci pour cet agent ("" si aucun).
     static QString conflit(int idAgent, int idFormation);
     // Agents dont la certification liée au type de la formation expire sous 90 jours.

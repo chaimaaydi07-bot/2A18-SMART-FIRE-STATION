@@ -3,6 +3,7 @@
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QVariant>
+#include <QRegularExpression>
 
 QString Inscription::libelleResultat(const QString &code)
 {
@@ -14,6 +15,62 @@ QString Inscription::libelleResultat(const QString &code)
 QString Inscription::libelleEtat(const QString &code)
 {
     return code == "attente" ? "Liste d'attente" : "Inscrit";
+}
+
+Retour Inscription::associerBadge(int idAgent, const QString &badge)
+{
+    const QString uid = badge.trimmed().toUpper();
+    static const QRegularExpression uidValide(QStringLiteral("^[0-9A-F]{4,40}$"));
+    if (idAgent <= 0 || !uidValide.match(uid).hasMatch())
+        return {false, "Le participant ou le numéro du badge RFID est invalide."};
+    if (!QSqlDatabase::database().isOpen())
+        return {false, "La connexion Oracle n'est pas ouverte."};
+
+    QSqlQuery doublon;
+    doublon.prepare("SELECT ID_AGENT FROM AGENT WHERE UPPER(BADGE_RFID)=?");
+    doublon.addBindValue(uid);
+    if (!doublon.exec()) return {false, doublon.lastError().text()};
+    if (doublon.next() && doublon.value(0).toInt() != idAgent)
+        return {false, "Ce badge est déjà associé à un autre agent."};
+
+    QSqlQuery update;
+    update.prepare("UPDATE AGENT SET BADGE_RFID=? WHERE ID_AGENT=?");
+    update.addBindValue(uid);
+    update.addBindValue(idAgent);
+    if (!update.exec()) return {false, update.lastError().text()};
+    if (update.numRowsAffected() == 0) return {false, "Agent introuvable."};
+    return {true, QString("Badge %1 associé à l'agent.").arg(uid)};
+}
+
+Retour Inscription::marquerPresenceParBadge(int idFormation, const QString &badge)
+{
+    const QString uid = badge.trimmed().toUpper();
+    static const QRegularExpression uidValide(QStringLiteral("^[0-9A-F]{4,40}$"));
+    if (idFormation <= 0 || !uidValide.match(uid).hasMatch())
+        return {false, "Le numéro de formation ou le badge RFID est invalide."};
+    if (!QSqlDatabase::database().isOpen())
+        return {false, "La connexion Oracle n'est pas ouverte."};
+
+    QSqlQuery agent;
+    agent.prepare("SELECT ID_AGENT, NOM, PRENOM FROM AGENT WHERE UPPER(BADGE_RFID)=?");
+    agent.addBindValue(uid);
+    if (!agent.exec()) return {false, agent.lastError().text()};
+    if (!agent.next()) return {false, "Badge inconnu : présence refusée."};
+    const int idAgent = agent.value(0).toInt();
+    const QString nom = agent.value(2).toString() + " " + agent.value(1).toString();
+
+    QSqlQuery inscription;
+    inscription.prepare("SELECT ETAT FROM INSCRIPTION WHERE ID_FORMATION=? AND ID_AGENT=?");
+    inscription.addBindValue(idFormation);
+    inscription.addBindValue(idAgent);
+    if (!inscription.exec()) return {false, inscription.lastError().text()};
+    if (!inscription.next()) return {false, nom + " n'est pas inscrit à cette formation."};
+    if (inscription.value(0).toString() != "inscrit")
+        return {false, nom + " est en liste d'attente : présence refusée."};
+
+    const Retour retour = marquer(idFormation, idAgent, 1, QString());
+    if (!retour.ok) return retour;
+    return {true, "Présence confirmée en base pour " + nom + "."};
 }
 
 static QString nomAgent(int idAgent)

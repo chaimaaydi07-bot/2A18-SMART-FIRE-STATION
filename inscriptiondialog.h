@@ -2,6 +2,8 @@
 #define INSCRIPTIONDIALOG_H
 #include <QDialog>
 #include <QPair>
+#include <QSerialPort>
+#include <QByteArray>
 #include "inscription.h"
 
 class QLabel; class QTableView; class QComboBox; class QSqlQueryModel;
@@ -20,5 +22,10 @@ private:
     QTableView *m_table;
     QComboBox *m_agents;
     QSqlQueryModel *m_model;
+    QSerialPort m_arduino;
+    QByteArray m_arduinoBuffer;
+    QLabel *m_arduinoEtat = nullptr;
+    int m_agentAssociation = 0;
+    bool m_modeAssociation = false;
 };
 #endif

@@ -11,6 +11,8 @@
 #include <QSqlQueryModel>
 #include <QMessageBox>
 #include <QSqlError>
+#include <QSerialPortInfo>
+#include <QSerialPort>
 #include <utility>
 
 InscriptionDialog::InscriptionDialog(int idFormation, QWidget *parent)
@@ -37,6 +39,12 @@ InscriptionDialog::InscriptionDialog(int idFormation, QWidget *parent)
     auto *absent = new QPushButton("Absent");
     auto *reussi = new QPushButton("Réussi");
     auto *echoue = new QPushButton("Échoué");
+    auto *portsArduino = new QComboBox;
+    auto *connecterArduino = new QPushButton("Connecter Arduino");
+    auto *associerBadge = new QPushButton("Associer le badge au participant sélectionné");
+    m_arduinoEtat = new QLabel("Arduino : non connecté. La présence RFID sera enregistrée dans Oracle.");
+    for (const QSerialPortInfo &port : QSerialPortInfo::availablePorts())
+        portsArduino->addItem(port.portName());
 
     auto *haut = new QHBoxLayout;
     haut->addWidget(new QLabel("Agent :")); haut->addWidget(m_agents, 1);
@@ -44,9 +52,84 @@ InscriptionDialog::InscriptionDialog(int idFormation, QWidget *parent)
     auto *bas = new QHBoxLayout;
     bas->addWidget(desinscrire); bas->addStretch();
     bas->addWidget(present); bas->addWidget(absent); bas->addWidget(reussi); bas->addWidget(echoue);
+    auto *ligneArduino = new QHBoxLayout;
+    ligneArduino->addWidget(new QLabel("Port RFID :"));
+    ligneArduino->addWidget(portsArduino);
+    ligneArduino->addWidget(connecterArduino);
+    ligneArduino->addWidget(associerBadge);
 
     auto *lay = new QVBoxLayout(this);
-    lay->addWidget(m_info); lay->addLayout(haut); lay->addWidget(m_table); lay->addLayout(bas);
+    lay->addWidget(m_info); lay->addLayout(haut); lay->addWidget(m_table);
+    lay->addLayout(ligneArduino); lay->addWidget(m_arduinoEtat); lay->addLayout(bas);
+
+    connect(connecterArduino, &QPushButton::clicked, this, [this, portsArduino, connecterArduino] {
+        if (m_arduino.isOpen()) {
+            m_arduino.close();
+            connecterArduino->setText("Connecter Arduino");
+            m_arduinoEtat->setText("Arduino : non connecté.");
+            m_modeAssociation = false;
+            return;
+        }
+        if (portsArduino->currentText().isEmpty()) {
+            portsArduino->clear();
+            for (const QSerialPortInfo &port : QSerialPortInfo::availablePorts())
+                portsArduino->addItem(port.portName());
+        }
+        if (portsArduino->currentText().isEmpty()) {
+            m_arduinoEtat->setText("Aucun port série trouvé. Branchez l'Arduino puis actualisez la fenêtre.");
+            return;
+        }
+        m_arduino.setPortName(portsArduino->currentText());
+        m_arduino.setBaudRate(QSerialPort::Baud9600);
+        m_arduino.setDataBits(QSerialPort::Data8);
+        m_arduino.setParity(QSerialPort::NoParity);
+        m_arduino.setStopBits(QSerialPort::OneStop);
+        m_arduino.setFlowControl(QSerialPort::NoFlowControl);
+        if (!m_arduino.open(QIODevice::ReadWrite)) {
+            m_arduinoEtat->setText("Connexion Arduino impossible : " + m_arduino.errorString());
+            return;
+        }
+        connecterArduino->setText("Déconnecter");
+        m_arduinoEtat->setText("Arduino connecté sur " + portsArduino->currentText()
+                               + " — sélectionnez un participant pour associer son badge, ou scannez pour noter sa présence.");
+    });
+
+    connect(associerBadge, &QPushButton::clicked, this, [this] {
+        if (!m_arduino.isOpen()) {
+            QMessageBox::information(this, "Arduino", "Connectez d'abord le lecteur RFID.");
+            return;
+        }
+        const auto cle = inscriptionSelectionnee();
+        if (cle.second <= 0) {
+            QMessageBox::information(this, "Arduino", "Sélectionnez d'abord un participant inscrit.");
+            return;
+        }
+        m_agentAssociation = cle.second;
+        m_modeAssociation = true;
+        m_arduinoEtat->setText("Association en attente : passez le badge de l'agent sélectionné devant le lecteur.");
+    });
+
+    connect(&m_arduino, &QSerialPort::readyRead, this, [this] {
+        m_arduinoBuffer += m_arduino.readAll();
+        int fin = -1;
+        while ((fin = m_arduinoBuffer.indexOf('\n')) >= 0) {
+            const QByteArray ligne = m_arduinoBuffer.left(fin).trimmed();
+            m_arduinoBuffer.remove(0, fin + 1);
+            if (!ligne.startsWith("BADGE:")) continue;
+            const QString badge = QString::fromLatin1(ligne.mid(6)).trimmed().toUpper();
+            const bool association = m_modeAssociation;
+            const Retour retour = association
+                ? Inscription::associerBadge(m_agentAssociation, badge)
+                : Inscription::marquerPresenceParBadge(m_idFormation, badge);
+            m_modeAssociation = false;
+            m_arduinoEtat->setText(retour.message);
+            const char *reponse = retour.ok
+                ? (association ? "BADGE_ASSOCIE\n" : "PRESENCE_OK\n")
+                : "PRESENCE_REFUS\n";
+            m_arduino.write(reponse);
+            if (retour.ok) rafraichir();
+        }
+    });
 
     connect(inscrire, &QPushButton::clicked, this, [this] {
         if (m_agents->currentIndex() < 0) return;
