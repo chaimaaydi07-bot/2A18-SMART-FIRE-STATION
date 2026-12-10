@@ -229,3 +229,84 @@ bool Agent::changerDisponibilite(QString id, QString disponibilite)
     erreur = ok ? QString() : query.lastError().text();
     return ok;
 }
+
+// ============================================================================
+//  Départ en intervention
+// ============================================================================
+// Quand un agent passe « En intervention », on l'affecte à l'incident le plus
+// récent auquel il n'est pas encore affecté (table d'association INTERVENTION).
+// Sa charge de travail (statistiques) augmente donc de 1.
+bool Agent::enregistrerIntervention(QString id)
+{
+    QSqlQuery query;
+    query.prepare("INSERT INTO INTERVENTION (id_agent, id_incident) "
+                  "SELECT :id, id_incident FROM ("
+                  "  SELECT i.id_incident FROM INCIDENT i "
+                  "  WHERE NOT EXISTS (SELECT 1 FROM INTERVENTION x "
+                  "                    WHERE x.id_agent = :id2 AND x.id_incident = i.id_incident) "
+                  "  ORDER BY i.date_heure DESC) "
+                  "WHERE ROWNUM = 1");
+    query.bindValue(":id",  id.toInt());
+    query.bindValue(":id2", id.toInt());
+
+    const bool ok = query.exec();
+    erreur = ok ? QString() : query.lastError().text();
+    return ok;     // aucun incident disponible : 0 ligne insérée, ce n'est pas une erreur
+}
+
+// ============================================================================
+//  Pointage : heure d'entrée et heure de sortie (table POINTAGE)
+// ============================================================================
+// Renvoie l'id du pointage « ouvert » de l'agent (entré mais pas encore sorti),
+// ou une chaîne vide s'il n'est pas dans la caserne.
+QString Agent::pointageOuvert(QString id)
+{
+    QSqlQuery query;
+    query.prepare("SELECT id_pointage FROM POINTAGE "
+                  "WHERE id_agent = :id AND heure_sortie IS NULL");
+    query.bindValue(":id", id.toInt());
+    if (!query.exec()) { erreur = query.lastError().text(); return QString(); }
+    erreur.clear();
+    return query.next() ? query.value(0).toString() : QString();
+}
+
+// Entrée : nouvelle ligne avec l'heure actuelle (id_pointage donné par le trigger)
+bool Agent::enregistrerEntree(QString id)
+{
+    QSqlQuery query;
+    query.prepare("INSERT INTO POINTAGE (id_agent, heure_entree) VALUES (:id, SYSDATE)");
+    query.bindValue(":id", id.toInt());
+    const bool ok = query.exec();
+    erreur = ok ? QString() : query.lastError().text();
+    return ok;
+}
+
+// Sortie : on complète la ligne ouverte avec l'heure actuelle
+bool Agent::enregistrerSortie(QString idPointage)
+{
+    QSqlQuery query;
+    query.prepare("UPDATE POINTAGE SET heure_sortie = SYSDATE WHERE id_pointage = :id");
+    query.bindValue(":id", idPointage.toInt());
+    const bool ok = query.exec() && query.numRowsAffected() > 0;
+    erreur = ok ? QString() : query.lastError().text();
+    return ok;
+}
+
+// Historique des passages, lu dans la base (jointure POINTAGE - AGENT)
+QSqlQueryModel *Agent::afficherPointages()
+{
+    auto *model = new QSqlQueryModel();
+    model->setQuery("SELECT * FROM ("
+                    "  SELECT a.prenom || ' ' || a.nom, a.cin, a.poste, "
+                    "         TO_CHAR(p.heure_entree, 'DD/MM/YYYY HH24:MI:SS'), "
+                    "         NVL(TO_CHAR(p.heure_sortie, 'DD/MM/YYYY HH24:MI:SS'), 'dans la caserne') "
+                    "  FROM POINTAGE p JOIN AGENT a ON a.id_agent = p.id_agent "
+                    "  ORDER BY p.heure_entree DESC, p.id_pointage DESC) "
+                    "WHERE ROWNUM <= 50");
+    model->setHeaderData(0, Qt::Horizontal, "Agent");
+    model->setHeaderData(1, Qt::Horizontal, "CIN");
+    model->setHeaderData(2, Qt::Horizontal, "Poste");
+    model->setHeaderData(3, Qt::Horizontal, "Heure d'entrée");
+    model->setHeaderData(4, Qt::Horizontal, "Heure de sortie");
+    return model;
+}

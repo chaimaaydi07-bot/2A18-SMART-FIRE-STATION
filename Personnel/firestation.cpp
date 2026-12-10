@@ -23,6 +23,7 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QTableView>
 #include <QLabel>
 #include <QLineEdit>
 #include <QLinearGradient>
@@ -346,12 +347,20 @@ struct Seg {
     QColor  color;
 };
 
-// Graphique en barres verticales (charge de travail par agent), animé
+// Graphique en barres verticales, animé.
+// Chaque barre = un libellé, une valeur et une couleur
+// (ex. charge de travail par agent, ou nombre d'agents par disponibilité).
+struct Barre {
+    QString libelle;
+    int     valeur;
+    QColor  couleur;
+};
+
 class BarChart : public QWidget
 {
 public:
-    explicit BarChart(const QList<FicheAgent> &agents, QWidget *parent = nullptr)
-        : QWidget(parent), m_agents(agents)
+    explicit BarChart(const QList<Barre> &barres, QWidget *parent = nullptr)
+        : QWidget(parent), m_barres(barres)
     {
         setMinimumHeight(250);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
@@ -363,11 +372,11 @@ protected:
     {
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
-        const int n = int(m_agents.size());
-        if (n == 0) { p.drawText(rect(), Qt::AlignCenter, "Aucun agent"); return; }
+        const int n = int(m_barres.size());
+        if (n == 0) { p.drawText(rect(), Qt::AlignCenter, "Aucune donnée"); return; }
 
         int max = 1;
-        for (const FicheAgent &a : m_agents) max = std::max(max, a.mois);
+        for (const Barre &b : m_barres) max = std::max(max, b.valeur);
 
         const int top = 26, bottom = 30;
         const int baseY = height() - bottom;
@@ -378,13 +387,13 @@ protected:
         const double ps = base.pointSizeF() > 0 ? base.pointSizeF() : 9.0;
 
         for (int i = 0; i < n; ++i) {
-            const FicheAgent &a = m_agents[i];
-            const int h = std::max(2, int(hMax * a.mois / max * m_prog));
+            const Barre &b = m_barres[i];
+            const int h = std::max(2, int(hMax * b.valeur / max * m_prog));
             const int x = int(slot * i + (slot - barW) / 2.0);
 
             QLinearGradient g(0, baseY - h, 0, baseY);
-            g.setColorAt(0, QColor("#d10000"));
-            g.setColorAt(1, QColor("#7a0000"));
+            g.setColorAt(0, b.couleur.lighter(115));
+            g.setColorAt(1, b.couleur.darker(140));
             p.setPen(Qt::NoPen);
             p.setBrush(g);
             p.drawRoundedRect(QRect(x, baseY - h, barW, h), 3, 3);
@@ -393,13 +402,12 @@ protected:
             p.setFont(bf);
             p.setPen(QColor("#222222"));
             p.drawText(QRect(int(slot * i), baseY - h - 20, int(slot), 18),
-                       Qt::AlignCenter, QString::number(qRound(a.mois * m_prog)));
+                       Qt::AlignCenter, QString::number(qRound(b.valeur * m_prog)));
 
             QFont sf = base; sf.setPointSizeF(std::max(7.0, ps - 1.5));
             p.setFont(sf);
             p.setPen(QColor("#777777"));
-            const QString nm = QFontMetrics(sf).elidedText(
-                a.nom + " " + a.prenom.left(1) + ".", Qt::ElideRight, int(slot) - 4);
+            const QString nm = QFontMetrics(sf).elidedText(b.libelle, Qt::ElideRight, int(slot) - 4);
             p.drawText(QRect(int(slot * i), baseY + 6, int(slot), 18), Qt::AlignCenter, nm);
         }
         p.setPen(QColor("#e4e0da"));
@@ -407,7 +415,7 @@ protected:
     }
 
 private:
-    QList<FicheAgent> m_agents;
+    QList<Barre> m_barres;
     double m_prog = 0.0;
 };
 
@@ -853,6 +861,9 @@ QWidget *FireStation::creerFormulaire()
 
     lblFormTitle = new QLabel("＋ Nouvel agent");
     lblFormTitle->setObjectName("titreForm");
+    // Un nom long passe à la ligne au lieu d'élargir le formulaire
+    // (sinon la liste du personnel à droite est coupée).
+    lblFormTitle->setWordWrap(true);
     l->addWidget(lblFormTitle);
     l->addWidget(etiquette("Saisir les informations de l'agent", "sousForm"));
     l->addSpacing(6);
@@ -924,6 +935,7 @@ QWidget *FireStation::creerFormulaire()
 
     // Mot de passe : affiché seulement si le poste a accès à l'application (voir ACCES)
     auto *lblMdp = new QLabel("Mot de passe de connexion");
+    lblMdp->setWordWrap(true);   // la liste des accès peut être longue
     lblMdp->setObjectName("lblMdp");
     lblMdp->setProperty("champ", "true");
     l->addWidget(lblMdp);
@@ -1147,9 +1159,41 @@ QWidget *FireStation::creerStatsWidget()
 
     QVBoxLayout *lc = nullptr;
     QFrame *cChart = nouvelleCarte(&lc);
-    lc->addWidget(etiquette("Charge de travail par agent", "h3"));
-    lc->addWidget(etiquette("Nombre d'interventions enregistrées (table INTERVENTION)", "sous"));
-    lc->addWidget(new BarChart(tri), 1);
+
+    // Choix de ce que montre le graphique
+    auto *ligneChoix = new QHBoxLayout;
+    auto *titreGraph = etiquette("Charge de travail par agent", "h3");
+    auto *sousGraph  = etiquette("Nombre d'interventions enregistrées (table INTERVENTION)", "sous");
+    auto *cbGraph = new QComboBox;
+    cbGraph->addItems({"Charge de travail par agent", "Agents par disponibilité"});
+    ligneChoix->addWidget(titreGraph, 1);
+    ligneChoix->addWidget(new QLabel("Afficher :"));
+    ligneChoix->addWidget(cbGraph);
+    lc->addLayout(ligneChoix);
+    lc->addWidget(sousGraph);
+
+    // Données des deux graphiques (calculées à partir des agents chargés depuis la base)
+    QList<Barre> barresCharge;                 // 1) interventions par agent
+    for (const FicheAgent &a : tri)
+        barresCharge.append({a.nom + " " + a.prenom.left(1) + ".", a.mois, QColor("#b00000")});
+    QList<Barre> barresDispo;                  // 2) nombre d'agents par disponibilité
+    for (const QString &d : DISPOS) {
+        int nb = 0;
+        for (const FicheAgent &a : m_agents) if (a.dispo == d) ++nb;
+        barresDispo.append({d, nb, couleurDispo(d)});
+    }
+
+    auto *graphes = new QStackedWidget;
+    graphes->addWidget(new BarChart(barresCharge));
+    graphes->addWidget(new BarChart(barresDispo));
+    lc->addWidget(graphes, 1);
+    connect(cbGraph, &QComboBox::currentIndexChanged, graphes,
+            [graphes, titreGraph, sousGraph](int i) {
+                graphes->setCurrentIndex(i);
+                titreGraph->setText(i == 0 ? "Charge de travail par agent" : "Agents par disponibilité");
+                sousGraph->setText(i == 0 ? "Nombre d'interventions enregistrées (table INTERVENTION)"
+                                          : "Disponible, en intervention, en repos, en congé, en formation (table AGENT)");
+            });
     mid->addWidget(cChart, 11);
 
     QList<Seg> gr = {{"Capitaine", 0, QColor("#8b0000")}, {"Lieutenant", 0, QColor("#b00000")},
@@ -1618,8 +1662,14 @@ void FireStation::modifier()
     a.id = m_agents[i].id;
     if (a.mdpHash.isEmpty()) a.mdpHash = m_agents[i].mdpHash;   // mot de passe vide = inchangé
     if (!ACCES.contains(a.poste)) a.mdpHash.clear();            // poste sans accès : compte désactivé
+    const bool partEnIntervention = a.dispo == "En intervention"
+                                    && m_agents[i].dispo != "En intervention";
     Agent agent = versAgent(a);                                     // Étape 3 : MODIFIER
     if (!agent.modifier()) { erreurBase("Modification", agent.derniereErreur()); return; }
+    // Départ en intervention : l'agent est affecté à l'incident le plus récent
+    // (table INTERVENTION) -> sa charge de travail augmente dans les statistiques
+    if (partEnIntervention && !agent.enregistrerIntervention(a.id))
+        erreurBase("Intervention", agent.derniereErreur());
     const QString cinModifie = a.cin;
     chargerAgents();                       // actualiser l'affichage après la modification
     reinitialiser();
@@ -2226,28 +2276,45 @@ bool FireStation::traiterBadge(const QString &badge, QString &message)
     Agent agent;
     if (!agent.chargerParBadge(badge)) {
         message = agent.derniereErreur().isEmpty()
-        ? QString("Carte %1 inconnue : entrée refusée.").arg(badge)
+        ? QString("Carte %1 inconnue : passage refusé.").arg(badge)
         : "Erreur de la base : " + agent.derniereErreur();
         return false;
     }
     const QString nomComplet = agent.getPrenom() + " " + agent.getNom()
                                + " (" + agent.getPoste() + ")";
+    const QString heure = QTime::currentTime().toString("HH:mm:ss");
+
+    // 1) L'agent est déjà dans la caserne : ce passage est sa SORTIE
+    const QString idPointage = agent.pointageOuvert(agent.getId());
+    if (!idPointage.isEmpty()) {
+        if (!agent.enregistrerSortie(idPointage)) {
+            message = "Erreur de la base : " + agent.derniereErreur();
+            return false;
+        }
+        message = nomComplet + " : sortie enregistrée à " + heure + ".";
+        return true;
+    }
+
+    // 2) Sinon c'est une ENTRÉE : contrôles avant d'ouvrir la porte
     if (agent.getDisponibilite() == "En congé") {
         message = nomComplet + " est en congé : entrée refusée.";
         return false;
     }
-    // Prise de service : un agent qui revient de repos redevient disponible
-    if (agent.getDisponibilite() == "En repos") {
+    QString detail;
+    if (agent.getDisponibilite() == "En repos") {     // prise de service
         if (!agent.changerDisponibilite(agent.getId(), "Disponible")) {
             message = "Erreur de la base : " + agent.derniereErreur();
             return false;
         }
-        message = nomComplet + " : entrée autorisée, prise de service (« En repos » → « Disponible »).";
+        detail = ", prise de service (« En repos » → « Disponible »)";
         chargerDonnees();      // le tableau des agents affiche la nouvelle disponibilité
         rafraichir();
-        return true;
     }
-    message = nomComplet + " : entrée autorisée.";
+    if (!agent.enregistrerEntree(agent.getId())) {
+        message = "Erreur de la base : " + agent.derniereErreur();
+        return false;
+    }
+    message = nomComplet + " : entrée enregistrée à " + heure + detail + ".";
     return true;
 }
 
@@ -2255,109 +2322,83 @@ void FireStation::ouvrirControleEntree()
 {
     QDialog dlg(this);
     dlg.setWindowTitle("Contrôle d'entrée du personnel — carte RFID (Arduino)");
-    dlg.resize(760, 480);
+    dlg.resize(860, 620);
     auto *l = new QVBoxLayout(&dlg);
-    l->addWidget(etiquette("L'agent passe sa carte à l'entrée de la caserne : l'application le cherche "
-                           "dans AGENT, refuse une carte inconnue ou un agent en congé, puis ordonne "
-                           "à l'Arduino d'ouvrir la porte.", "sous"));
+    l->addWidget(etiquette("L'agent passe sa carte : l'application le cherche dans AGENT, enregistre "
+                           "son heure d'entrée puis de sortie dans POINTAGE, refuse une carte inconnue "
+                           "ou un agent en congé, et ordonne à l'Arduino d'ouvrir la porte.", "sous"));
 
-    // 1) Connexion à la carte Arduino
+    // 1) Connexion automatique à la carte Arduino (premier port trouvé)
     auto *ligneCnx = new QHBoxLayout;
-    auto *cbPort = new QComboBox;
-    cbPort->addItems(Arduino::ports_disponibles());
-    auto *btnCnx = new QPushButton(m_arduinoEntree.getserial()->isOpen() ? "Déconnecter" : "Connecter");
-    auto *lblEtat = new QLabel(m_arduinoEntree.getserial()->isOpen()
-                                   ? "Arduino connecté sur " + m_arduinoEntree.getserial()->portName()
-                                   : "Arduino : non connecté");
-    ligneCnx->addWidget(new QLabel("Port :"));
-    ligneCnx->addWidget(cbPort);
-    ligneCnx->addWidget(btnCnx);
+    auto *lblEtat = new QLabel;
+    auto *btnCnx = new QPushButton("Réessayer");
     ligneCnx->addWidget(lblEtat, 1);
+    ligneCnx->addWidget(btnCnx);
     l->addLayout(ligneCnx);
 
-    // 2) Test sans lecteur : saisir le numéro d'une carte
-    auto *ligneSim = new QHBoxLayout;
-    auto *edBadge = new QLineEdit;
-    edBadge->setPlaceholderText("Numéro de carte (ex. A1B2C3D4)");
-    edBadge->setValidator(new QRegularExpressionValidator(QRegularExpression("[0-9A-Fa-f]{0,20}"), edBadge));
-    auto *btnSim = new QPushButton("Simuler le passage de la carte");
-    ligneSim->addWidget(edBadge, 1);
-    ligneSim->addWidget(btnSim);
-    l->addLayout(ligneSim);
+    auto connecter = [this, lblEtat, btnCnx] {
+        if (!m_arduinoEntree.getserial()->isOpen()) {
+            const QStringList ports = Arduino::ports_disponibles();
+            if (!ports.isEmpty())
+                m_arduinoEntree.connect_arduino(ports.first());
+        }
+        const bool ok = m_arduinoEntree.getserial()->isOpen();
+        lblEtat->setText(ok ? "✔ Lecteur prêt (" + m_arduinoEntree.getserial()->portName() + ")"
+                            : "✖ Lecteur non détecté : branchez la carte Arduino puis cliquez sur Réessayer.");
+        lblEtat->setStyleSheet(ok ? "color:#2e7d32; font-weight:bold;" : "color:#c62828; font-weight:bold;");
+        btnCnx->setVisible(!ok);
+    };
+    connecter();
+    connect(btnCnx, &QPushButton::clicked, &dlg, connecter);
 
-    // Activité 2 de l'atelier, intégrée : commander une lampe depuis l'application
-    // (Qt -> Arduino : "1" allumer, "0" éteindre, "2" plus fort, "3" moins fort ;
-    //  Arduino -> Qt : "LED:1" ou "LED:0" = nouvel état de la lampe)
-    auto *boxLampe = new QGroupBox("Test de la liaison — activité 2 de l'atelier (lampe)");
-    auto *ligneLampe = new QHBoxLayout(boxLampe);
-    auto *lblLampe = new QLabel("Lampe : ?");
-    const QList<QPair<QString, QByteArray>> commandes = {
-                                                          {"ON", "1"}, {"OFF", "0"}, {"+", "2"}, {"−", "3"}};
-    for (const auto &cmd : commandes) {
-        auto *b = new QPushButton(cmd.first);
-        b->setFixedWidth(56);
-        ligneLampe->addWidget(b);
-        const QByteArray code = cmd.second;
-        connect(b, &QPushButton::clicked, &dlg, [this, code, lblEtat] {
-            if (!m_arduinoEntree.write_to_arduino(code))
-                lblEtat->setText("Connectez d'abord la carte Arduino.");
-        });
-    }
-    ligneLampe->addWidget(lblLampe, 1);
-    l->addWidget(boxLampe);
+    // 2) Dernier passage + historique des entrées et sorties, LU DANS LA BASE (table POINTAGE)
+    auto *lblDernier = new QLabel("Passez une carte : 1er passage = entrée, 2e passage = sortie.");
+    lblDernier->setWordWrap(true);
+    l->addWidget(lblDernier);
+    l->addWidget(etiquette("Historique des passages (table POINTAGE)", "h3"));
+    auto *tablePointages = new QTableView;
+    tablePointages->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    tablePointages->setSelectionBehavior(QAbstractItemView::SelectRows);
+    tablePointages->setAlternatingRowColors(true);
+    tablePointages->verticalHeader()->setVisible(false);
+    tablePointages->horizontalHeader()->setStretchLastSection(true);
+    l->addWidget(tablePointages, 1);
 
-    // 3) Historique des passages
-    auto *journal = new QListWidget;
-    journal->setWordWrap(true);
-    journal->setAlternatingRowColors(true);
-    journal->addItems(m_journalEntree);
-    l->addWidget(journal, 1);
+    auto rechargerPointages = [tablePointages] {
+        QAbstractItemModel *ancien = tablePointages->model();
+        QSqlQueryModel *model = Agent::afficherPointages();
+        model->setParent(tablePointages);
+        tablePointages->setModel(model);
+        tablePointages->resizeColumnsToContents();
+        delete ancien;
+    };
+    rechargerPointages();
 
     // Traitement d'une carte : base de données puis réponse à l'Arduino
-    auto traiter = [this, journal](const QString &badge) {
+    auto traiter = [this, lblDernier, rechargerPointages](const QString &badge) {
         QString message;
         const bool ok = traiterBadge(badge, message);
         if (m_arduinoEntree.getserial()->isOpen())
             m_arduinoEntree.write_to_arduino(ok ? "OUVRIR" : "REFUS");
-        const QString entree = QDateTime::currentDateTime().toString("dd/MM/yyyy HH:mm:ss")
-                               + (ok ? "  ✔ " : "  ✖ ") + message;
-        m_journalEntree.prepend(entree);
-        journal->insertItem(0, entree);
-        journal->item(0)->setForeground(ok ? QColor("#2e7d32") : QColor("#c62828"));
+        lblDernier->setText((ok ? "✔ " : "✖ ") + message);
+        lblDernier->setStyleSheet(ok ? "color:#2e7d32; font-weight:bold;" : "color:#c62828; font-weight:bold;");
+        rechargerPointages();
     };
 
-    connect(btnCnx, &QPushButton::clicked, &dlg, [this, cbPort, btnCnx, lblEtat] {
-        if (m_arduinoEntree.getserial()->isOpen()) {
-            m_arduinoEntree.close_arduino();
-            btnCnx->setText("Connecter");
-            lblEtat->setText("Arduino : non connecté");
-        } else if (cbPort->currentText().isEmpty()) {
-            lblEtat->setText("Aucun port trouvé : branchez la carte Arduino.");
-        } else if (m_arduinoEntree.connect_arduino(cbPort->currentText())) {
-            btnCnx->setText("Déconnecter");
-            lblEtat->setText("Arduino connecté sur " + cbPort->currentText());
-        } else {
-            lblEtat->setText("Connexion impossible : " + m_arduinoEntree.getserial()->errorString());
-        }
-    });
-    connect(btnSim, &QPushButton::clicked, &dlg, [edBadge, traiter] {
-        if (edBadge->text().isEmpty()) return;
-        traiter(edBadge->text().toUpper());
-        edBadge->clear();
-    });
     // Réception d'un message de l'Arduino : "BADGE:<numéro>"
-    connect(m_arduinoEntree.getserial(), &QSerialPort::readyRead, &dlg, [this, traiter, lblLampe] {
+    connect(m_arduinoEntree.getserial(), &QSerialPort::readyRead, &dlg, [this, traiter] {
         for (const QByteArray &msg : m_arduinoEntree.read_from_arduino())
             if (msg.startsWith("BADGE:"))
                 traiter(QString::fromLatin1(msg.mid(6)).trimmed().toUpper());
-            else if (msg == "LED:1") lblLampe->setText("Lampe : ON");
-            else if (msg == "LED:0") lblLampe->setText("Lampe : OFF");
     });
 
     auto *bb = new QDialogButtonBox(QDialogButtonBox::Close);
     connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
     l->addWidget(bb);
     dlg.exec();
+    // Libérer le port série à la fermeture : la même carte Arduino peut
+    // ensuite être utilisée par un autre module (ex. Incidents).
+    m_arduinoEntree.close_arduino();
 }
 // ============================================================================
 //  Innovation 2 : recommandation de certifications
