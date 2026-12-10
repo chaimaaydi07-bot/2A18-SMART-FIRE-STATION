@@ -1,5 +1,12 @@
 #include <QtWidgets>
 #include <QSystemTrayIcon>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QStandardPaths>
+#include <QSaveFile>
+#include <QSqlQuery>
+#include <QSqlError>
 #include <QPainterPath>
 #include <QPdfWriter>
 #include <QPageLayout>
@@ -693,7 +700,7 @@ private:
     QTextEdit *descriptionInput = nullptr;
     QComboBox *statusInput = nullptr;
     QLabel *arduinoTestStatus = nullptr;
-    enum class SourceAlerte { Aucune, Simulation, Arduino };
+    enum class SourceAlerte { Aucune, Arduino };
     SourceAlerte sourceAlerte = SourceAlerte::Aucune;
     Arduino arduino;
 
@@ -804,7 +811,7 @@ private:
             new QPushButton("Statistiques");
 
         auto *pdfButton =
-            new QPushButton("Exporter en PDF");
+            new QPushButton("Fiche de mission (PDF)");
 
         for (
             QPushButton *button :
@@ -1050,20 +1057,15 @@ private:
         form->addLayout(formButtons);
 
         auto *serialButton = createButton("Connecter Arduino");
-        auto *simulateArduinoButton = createButton("Simuler une alerte Arduino");
         arduinoTestStatus = new QLabel("Arduino : non connecté", formCard);
         arduinoTestStatus->setWordWrap(true);
         form->addWidget(serialButton);
-        form->addWidget(simulateArduinoButton);
         form->addWidget(arduinoTestStatus);
         connect(serialButton, &QPushButton::clicked, this, [this, serialButton] {
             if (arduino.getserial()->isOpen())
                 fermerPortArduino(serialButton);
             else
                 connecterArduino(serialButton);
-        });
-        connect(simulateArduinoButton, &QPushButton::clicked, this, [this] {
-            recevoirAlerteArduino(SourceAlerte::Simulation);
         });
         connect(arduino.getserial(), &QSerialPort::readyRead, this, [this] {
             lireArduino();
@@ -1533,10 +1535,7 @@ private:
         sourceAlerte = source;
         statusInput->setCurrentText("Signalé");
         arduinoTestStatus->setText(
-            (source == SourceAlerte::Arduino
-                ? QStringLiteral("Alerte Arduino reçue")
-                : QStringLiteral("ALERTE_INCIDENT simulée"))
-            + " : complétez l’adresse et le code, puis cliquez sur Ajouter.");
+            "Alerte Arduino reçue : complétez l’adresse et le code, puis cliquez sur Ajouter.");
         addressInput->setFocus();
     }
 
@@ -1632,8 +1631,6 @@ private:
                 arduino.write_to_arduino("INCIDENT_ERREUR");
                 sourceAlerte = SourceAlerte::Aucune;
                 arduinoTestStatus->setText("Échec de l’ajout. Corrigez puis relancez l’alerte.");
-            } else if (sourceAlerte == SourceAlerte::Simulation) {
-                arduinoTestStatus->setText("Test Arduino : échec de l’ajout. Corrigez puis réessayez.");
             }
             showDatabaseError("Ajout impossible", erreur);
             return;
@@ -1646,8 +1643,6 @@ private:
             arduinoTestStatus->setText(envoiEnFile
                 ? "Oracle : incident enregistré. Confirmation mise en file d’envoi série."
                 : "Oracle : incident enregistré, mais confirmation Arduino indisponible.");
-        } else if (source == SourceAlerte::Simulation) {
-            arduinoTestStatus->setText("Oracle : incident enregistré. Réponse simulée : INCIDENT_OK.");
         }
         notifyUrgentIncident(incident);
         reloadAfterWrite("L'ajout");
@@ -1686,6 +1681,127 @@ private:
         reloadAfterWrite("La modification");
     }
 
+    static QString cheminHistoriqueArchives()
+    {
+        return QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation))
+            .filePath("historique_archivage.txt");
+    }
+
+    void noterArchivage(QWidget *parent, const QString &action, const QString &id,
+                         const QString &code, const QString &statutAvant,
+                         const QString &statutApres)
+    {
+        const QString chemin = cheminHistoriqueArchives();
+        QFile fichier(chemin);
+        auto nettoyer = [](QString valeur) {
+            return valeur.replace('\r', ' ').replace('\n', ' ').replace('\t', ' ');
+        };
+
+        const QByteArray ligne = QString("%1 | %2 | Incident : %3 | Code : %4 | %5 → %6\n")
+            .arg(QDateTime::currentDateTime().toString(Qt::ISODate), action,
+                 nettoyer(id), nettoyer(code), nettoyer(statutAvant), nettoyer(statutApres))
+            .toUtf8();
+
+        if (!QDir().mkpath(QFileInfo(chemin).absolutePath())
+            || !fichier.open(QIODevice::WriteOnly | QIODevice::Append)
+            || fichier.write(ligne) != ligne.size()
+            || !fichier.flush()) {
+            QMessageBox::warning(parent, "Historique d’archivage",
+                "Le statut a été mis à jour dans Oracle, mais le journal n’a pas pu être écrit :\n"
+                + QDir::toNativeSeparators(chemin));
+        }
+    }
+
+    void afficherHistoriqueArchives(QWidget *parent)
+    {
+        const QString chemin = cheminHistoriqueArchives();
+        QFile fichier(chemin);
+        QString contenu = "Aucune opération enregistrée dans ce fichier.";
+        if (fichier.exists()) {
+            if (!fichier.open(QIODevice::ReadOnly)) {
+                QMessageBox::warning(parent, "Historique d’archivage", fichier.errorString());
+                return;
+            }
+            const QByteArray octets = fichier.readAll();
+            if (fichier.error() != QFileDevice::NoError) {
+                QMessageBox::warning(parent, "Historique d’archivage", fichier.errorString());
+                return;
+            }
+            contenu = QString::fromUtf8(octets);
+        }
+
+        QDialog journal(parent);
+        journal.setWindowTitle("Historique d’archivage");
+        journal.resize(780, 350);
+        auto *layout = new QVBoxLayout(&journal);
+        auto *emplacement = new QLabel(QDir::toNativeSeparators(chemin), &journal);
+        emplacement->setTextFormat(Qt::PlainText);
+        emplacement->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        emplacement->setWordWrap(true);
+        layout->addWidget(emplacement);
+        auto *texte = new QPlainTextEdit(&journal);
+        texte->setReadOnly(true);
+        texte->setPlainText(contenu);
+        layout->addWidget(texte);
+        auto *fermer = new QPushButton("Fermer", &journal);
+        layout->addWidget(fermer);
+        connect(fermer, &QPushButton::clicked, &journal, &QDialog::accept);
+        journal.exec();
+    }
+
+    void exporterArchivesCsv(QWidget *parent)
+    {
+        if (!loadIncidents())
+            return;
+
+        // Le BOM UTF-8 conserve les accents lors de l'ouverture dans Excel.
+        QByteArray csv("\xEF\xBB\xBF");
+        auto ajouterLigne = [&csv](QStringList champs) {
+            for (QString &champ : champs) {
+                const QString debut = champ.trimmed();
+                if (!debut.isEmpty() && QString("=+-@").contains(debut.front()))
+                    champ.prepend("'");
+                champ.replace("\"", "\"\"");
+                champ = "\"" + champ + "\"";
+            }
+            csv += champs.join(';').toUtf8() + "\r\n";
+        };
+        ajouterLigne({"ID", "Code", "Type", "Date et heure de l'incident", "Adresse",
+                      "Gravité", "Victimes déclarées", "Description", "Statut"});
+        int nombre = 0;
+        for (const Incident &incident : incidents) {
+            if (!incident.getArchived())
+                continue;
+            ajouterLigne({incident.getId(), incident.getCode(), incident.getType(),
+                         incident.getDate().toString("dd/MM/yyyy HH:mm:ss"),
+                         incident.getAddress(), incident.getGravity(),
+                         QString::number(incident.getVictims()), incident.getDescription(),
+                         incident.getStatus()});
+            ++nombre;
+        }
+        if (!nombre) {
+            QMessageBox::information(parent, "Archives", "Aucun incident archivé à exporter.");
+            return;
+        }
+
+        QString chemin = QFileDialog::getSaveFileName(
+            parent, "Exporter les incidents archivés",
+            QDir(QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation))
+                .filePath("incidents_archives.csv"), "CSV (*.csv)");
+        if (chemin.isEmpty())
+            return;
+        if (!chemin.endsWith(".csv", Qt::CaseInsensitive))
+            chemin += ".csv";
+
+        QSaveFile fichier(chemin);
+        if (!fichier.open(QIODevice::WriteOnly) || fichier.write(csv) != csv.size() || !fichier.commit()) {
+            QMessageBox::warning(parent, "Export impossible", fichier.errorString());
+            return;
+        }
+        QMessageBox::information(parent, "Archives exportées",
+                                 "Fichier enregistré :\n" + QDir::toNativeSeparators(chemin));
+    }
+
     void showArchives()
     {
         if (!loadIncidents())
@@ -1721,7 +1837,8 @@ private:
             auto *restore = new QPushButton("Restaurer", archives);
             archives->setCellWidget(row, 5, restore);
             connect(restore, &QPushButton::clicked, &dialog,
-                    [this, &dialog, archives, empty, restore, id = incident.getId()] {
+                    [this, &dialog, archives, empty, restore, id = incident.getId(),
+                     code = incident.getCode()] {
                 bool ok = false;
                 const QString statut = QInputDialog::getItem(
                     &dialog, "Restaurer l’incident", "Statut après restauration :",
@@ -1735,6 +1852,8 @@ private:
                     return;
                 }
 
+                noterArchivage(&dialog, "RESTAURATION", id, code, "Archivé", statut);
+
                 for (int i = 0; i < archives->rowCount(); ++i) {
                     if (archives->cellWidget(i, 5) == restore) {
                         archives->removeRow(i);
@@ -1747,6 +1866,14 @@ private:
         }
 
         empty->setVisible(archives->rowCount() == 0);
+        auto *exportCsv = new QPushButton("Exporter les incidents archivés (CSV)", &dialog);
+        layout->addWidget(exportCsv);
+        connect(exportCsv, &QPushButton::clicked, &dialog,
+                [this, &dialog] { exporterArchivesCsv(&dialog); });
+        auto *historique = new QPushButton("Historique d’archivage", &dialog);
+        layout->addWidget(historique);
+        connect(historique, &QPushButton::clicked, &dialog,
+                [this, &dialog] { afficherHistoriqueArchives(&dialog); });
         auto *close = new QPushButton("Fermer", &dialog);
         layout->addWidget(close);
         connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
@@ -1786,6 +1913,8 @@ private:
             return;
         }
 
+        noterArchivage(this, "ARCHIVAGE", incident->getId(), incident->getCode(),
+                       incident->getStatus(), "Archivé");
         reloadAfterWrite("L'archivage");
     }
 
@@ -2624,389 +2753,153 @@ private:
 
     void exportIncidentsPdf()
     {
-        QString path =
-            QFileDialog::getSaveFileName(
-                this,
-                "Exporter le rapport de suivi",
-                "rapport_suivi_incidents.pdf",
-                "PDF (*.pdf)"
-                );
-
-        if (path.isEmpty())
+        if (!loadIncidents())
             return;
 
-        if (!path.endsWith(
-                ".pdf",
-                Qt::CaseInsensitive
-                )) {
-            path += ".pdf";
+        QDialog choix(this);
+        choix.setWindowTitle("Choisir la mission");
+        auto *choixLayout = new QVBoxLayout(&choix);
+        choixLayout->addWidget(new QLabel("Sélectionnez un incident en cours."));
+        auto *liste = new QComboBox;
+        std::vector<Incident> missions;
+        for (const Incident &incident : incidents) {
+            if (incident.getArchived() || incident.getStatus() != "En cours")
+                continue;
+            missions.push_back(incident);
+            const QString code = incident.getCode().isEmpty() ? incident.getId() : incident.getCode();
+            liste->addItem(QString("%1 — %2 — %3")
+                               .arg(code, incident.getType(), incident.getAddress()));
+            if (incident.getId() == selectedId)
+                liste->setCurrentIndex(liste->count() - 1);
         }
+        if (missions.empty()) {
+            delete liste;
+            QMessageBox::information(this, "Fiche de mission", "Aucun incident en cours.");
+            return;
+        }
+        choixLayout->addWidget(liste);
+        auto *boutons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        boutons->button(QDialogButtonBox::Ok)->setText("Exporter");
+        choixLayout->addWidget(boutons);
+        connect(boutons, &QDialogButtonBox::accepted, &choix, &QDialog::accept);
+        connect(boutons, &QDialogButtonBox::rejected, &choix, &QDialog::reject);
+        if (choix.exec() != QDialog::Accepted || liste->currentIndex() < 0)
+            return;
 
-        auto report = filteredIncidents();
-
-        auto priorityRank = [](
-                                const Incident *incident
-                                ) {
-            const QString priority =
-                calculatePriority(*incident);
-
-            if (priority == "Urgente") return 4;
-            if (priority == "Haute") return 3;
-            if (priority == "Normale") return 2;
-
-            return 1;
+        const Incident incident = missions.at(liste->currentIndex());
+        QStringList erreurs;
+        auto lireAffectations = [&](const QString &sql, const QString &rubrique) {
+            QSqlQuery query;
+            if (query.prepare(sql)) {
+                query.bindValue(":incident", incident.getId());
+                if (query.exec()) {
+                    QStringList lignes;
+                    while (query.next())
+                        lignes.append(query.value(0).toString());
+                    if (!query.lastError().isValid())
+                        return lignes;
+                }
+            }
+            erreurs.append(rubrique);
+            return QStringList{"Indisponible : lecture de la base impossible."};
         };
 
-        std::stable_sort(
-            report.begin(),
-            report.end(),
-            [priorityRank](
-                const Incident *a,
-                const Incident *b
-                ) {
-                const int ar = priorityRank(a);
-                const int br = priorityRank(b);
+        const QStringList equipe = lireAffectations(
+            "SELECT a.prenom || ' ' || a.nom || ' — ' || a.poste "
+            "FROM INTERVENTION i JOIN AGENT a ON a.id_agent = i.id_agent "
+            "WHERE i.id_incident = :incident ORDER BY a.nom, a.prenom, a.id_agent",
+            "Équipe");
+        const QStringList vehicules = lireAffectations(
+            "SELECT v.type || ' — ' || v.matricule "
+            "FROM MOBILISATION m JOIN VEHICULE v ON v.id_vehicule = m.id_vehicule "
+            "WHERE m.id_incident = :incident ORDER BY v.matricule",
+            "Véhicules");
+        const QStringList equipements = lireAffectations(
+            "SELECT e.nom || ' — véhicule ' || v.matricule "
+            "FROM MOBILISATION m JOIN VEHICULE v ON v.id_vehicule = m.id_vehicule "
+            "JOIN EQUIPEMENT e ON e.id_vehicule = v.id_vehicule "
+            "WHERE m.id_incident = :incident ORDER BY v.matricule, e.nom",
+            "Matériel");
+        if (!erreurs.isEmpty())
+            QMessageBox::warning(this, "Fiche de mission",
+                "Rubriques indisponibles dans Oracle : " + erreurs.join(", ")
+                + ". Le PDF signalera ces informations manquantes.");
 
-                if (ar != br)
-                    return ar > br;
+        const QString reference = incident.getCode().isEmpty() ? incident.getId() : incident.getCode();
+        QString nomFichier = reference;
+        nomFichier.replace(QRegularExpression("[^A-Za-z0-9_-]"), "_");
+        QString chemin = QFileDialog::getSaveFileName(
+            this, "Enregistrer la fiche de mission",
+            "fiche_mission_" + nomFichier + ".pdf", "PDF (*.pdf)");
+        if (chemin.isEmpty())
+            return;
+        if (!chemin.endsWith(".pdf", Qt::CaseInsensitive))
+            chemin += ".pdf";
 
-                return a->getDate() > b->getDate();
-            }
-            );
-
-        int signaled = 0;
-        int inProgress = 0;
-        int finished = 0;
-        int victims = 0;
-        int urgent = 0;
-
-        QMap<QString, int> byType;
-        QMap<QString, int> byZone;
-
-        for (const Incident *incident : report) {
-            if (incident->getStatus() == "Signalé")
-                ++signaled;
-            else if (incident->getStatus() == "En cours")
-                ++inProgress;
-            else if (incident->getStatus() == "Terminé")
-                ++finished;
-
-            victims += incident->getVictims();
-
-            ++byType[incident->getType()];
-            ++byZone[incident->getAddress()];
-
-            if (
-                incident->getStatus() != "Terminé" &&
-                calculatePriority(*incident) == "Urgente"
-                ) {
-                ++urgent;
-            }
-        }
-
-        QString scope =
-            "Incidents non archivés (filtres de la liste)";
-
-        if (!searchInput->text().trimmed().isEmpty()) {
-            scope += " | Recherche : " +
-                     searchInput
-                         ->text()
-                         .trimmed()
-                         .toHtmlEscaped();
-        }
-
-        if (gravityFilter->currentIndex() > 0) {
-            scope += " | Gravité : " +
-                     gravityFilter
-                         ->currentText()
-                         .toHtmlEscaped();
-        }
+        auto valeur = [](const QString &texte) {
+            return texte.trimmed().isEmpty() ? QString("Non renseigné")
+                                             : texte.toHtmlEscaped().replace("\n", "<br>");
+        };
+        auto bloc = [&valeur](const QString &titre, const QStringList &lignes) {
+            QString html = "<h2>" + titre + "</h2>";
+            if (lignes.isEmpty())
+                return html + "<p>Non renseigné</p>";
+            html += "<ul>";
+            for (const QString &ligne : lignes)
+                html += "<li>" + valeur(ligne) + "</li>";
+            return html + "</ul>";
+        };
 
         QString html = QString::fromUtf8(R"HTML(
-<html>
-<head>
-<meta charset="utf-8">
-<style>
-body {
-    font-family: Arial;
-    color: #302934;
-    font-size: 10pt;
-}
-h1 {
-    color: #981a27;
-}
-h2 {
-    color: #5b1722;
-    margin-top: 18px;
-}
-.meta {
-    color: #6d6470;
-}
-table {
-    width: 100%;
-    border-collapse: collapse;
-}
-th {
-    color: white;
-    background: #5b1722;
-    padding: 7px;
-}
-td {
-    border: 1px solid #dedede;
-    padding: 6px;
-}
-.summary td {
-    text-align: center;
-    background: #fbf6f7;
-}
-.summary strong {
-    color: #981a27;
-    font-size: 15pt;
-}
-.urgent {
-    background: #fff0f1;
-    color: #981a27;
-}
-.high {
-    background: #fff7e4;
-}
-</style>
-</head>
-<body>
-<h1>Rapport de suivi des incidents</h1>
+<html><head><meta charset="utf-8"><style>
+body { font-family: Arial; font-size: 11pt; color: #172435; }
+h1 { color: #782624; font-size: 25pt; }
+h2 { color: #782624; font-size: 14pt; }
+td { padding: 8px; }
+</style></head><body>
+<p><b>SMART FIRE STATION | OPÉRATIONS</b></p>
+<h1>Fiche de mission</h1>
 )HTML");
+        html += "<p><b>Référence :</b> " + valeur(reference)
+             + " &nbsp; | &nbsp; <b>Statut :</b> En cours</p>";
+        html += "<h2>Destination</h2><p><b>" + valeur(incident.getAddress()) + "</b></p>";
+        html += "<h2>Situation signalée</h2><table width='100%' cellspacing='0' cellpadding='6'>"
+             "<tr><td><b>Type</b></td><td>" + valeur(incident.getType()) + "</td></tr>"
+             "<tr><td><b>Date et heure de l’incident</b></td><td>"
+             + valeur(incident.getDate().toString("dd/MM/yyyy à HH:mm")) + "</td></tr>"
+             "<tr><td><b>Gravité / priorité</b></td><td>" + valeur(incident.getGravity())
+             + " / " + valeur(calculatePriority(incident)) + "</td></tr>"
+             "<tr><td><b>Victimes déclarées</b></td><td>"
+             + QString::number(incident.getVictims()) + "</td></tr></table>";
+        html += "<p><b>Description :</b><br>" + valeur(incident.getDescription()) + "</p>";
+        html += bloc("Équipe affectée", equipe);
+        html += bloc("Véhicules mobilisés", vehicules);
+        html += bloc("Matériel affecté aux véhicules mobilisés", equipements);
+        html += "<hr><p>Fiche générée le "
+             + QDateTime::currentDateTime().toString("dd/MM/yyyy à HH:mm")
+             + ".</p></body></html>";
 
-        html +=
-            "<p class='meta'>Généré le " +
-            QDateTime::currentDateTime().toString(
-                "dd/MM/yyyy à HH:mm"
-                ) +
-            "<br>Contexte : " +
-            scope +
-            "</p>";
-
-        html +=
-            "<p><b>Suivi opérationnel :</b> "
-            "état daté des incidents, "
-            "urgences actives et victimes déclarées "
-            "pour faciliter le suivi et le partage "
-            "des informations.</p>";
-
-        html += QString(
-                    "<table class='summary'><tr>"
-                    "<td><strong>%1</strong><br>Total sélectionné</td>"
-                    "<td><strong>%2</strong><br>Urgences actives</td>"
-                    "<td><strong>%3</strong><br>Signalés</td>"
-                    "<td><strong>%4</strong><br>En cours</td>"
-                    "<td><strong>%5</strong><br>Terminés</td>"
-                    "<td><strong>%6</strong><br>Victimes déclarées</td>"
-                    "</tr></table>"
-                    )
-                    .arg(static_cast<int>(report.size()))
-                    .arg(urgent)
-                    .arg(signaled)
-                    .arg(inProgress)
-                    .arg(finished)
-                    .arg(victims);
-
-        auto appendRow = [&html](
-                             const QStringList &cells,
-                             const QString &rowClass = QString()
-                             ) {
-            html += "<tr" + rowClass + ">";
-
-            for (const QString &cell : cells) {
-                html +=
-                    "<td>" +
-                    cell.toHtmlEscaped() +
-                    "</td>";
-            }
-
-            html += "</tr>";
-        };
-
-        html +=
-            "<h2>Incidents nécessitant "
-            "une intervention immédiate</h2>";
-
-        if (urgent == 0) {
-            html +=
-                "<p>Aucun incident urgent actif "
-                "dans la sélection actuelle.</p>";
-        } else {
-            html +=
-                "<table><tr>"
-                "<th>ID</th>"
-                "<th>Type</th>"
-                "<th>Adresse</th>"
-                "<th>Victimes</th>"
-                "<th>Statut</th>"
-                "</tr>";
-
-            for (const Incident *incident : report) {
-                if (
-                    incident->getStatus() == "Terminé" ||
-                    calculatePriority(*incident) != "Urgente"
-                    ) {
-                    continue;
-                }
-
-                appendRow(
-                    {
-                        incidentNumber(incident->getId()),
-                        incident->getType(),
-                        incident->getAddress(),
-                        QString::number(incident->getVictims()),
-                        incident->getStatus()
-                    },
-                    " class='urgent'"
-                    );
-            }
-
-            html += "</table>";
+        QSaveFile fichier(chemin);
+        if (!fichier.open(QIODevice::WriteOnly)) {
+            QMessageBox::warning(this, "Export impossible", fichier.errorString());
+            return;
         }
-
-        html +=
-            "<h2>Détail des incidents classés par priorité</h2>"
-            "<table><tr>"
-            "<th>ID</th>"
-            "<th>Type</th>"
-            "<th>Date</th>"
-            "<th>Adresse</th>"
-            "<th>Gravité</th>"
-            "<th>Victimes</th>"
-            "<th>Statut</th>"
-            "<th>Priorité</th>"
-            "</tr>";
-
-        if (report.empty()) {
-            html +=
-                "<tr><td colspan='8'>"
-                "Aucun incident ne correspond "
-                "aux filtres sélectionnés."
-                "</td></tr>";
-        }
-
-        for (const Incident *incident : report) {
-            const QString priority =
-                calculatePriority(*incident);
-
-            const QString rowClass =
-                priority == "Urgente"
-                    ? " class='urgent'"
-                    : priority == "Haute"
-                          ? " class='high'"
-                          : "";
-
-            appendRow(
-                {
-                    incidentNumber(incident->getId()),
-                    incident->getType(),
-                    incident->getDate().toString(
-                        "dd/MM/yyyy HH:mm"
-                        ),
-                    incident->getAddress(),
-                    incident->getGravity(),
-                    QString::number(incident->getVictims()),
-                    incident->getStatus(),
-                    priority
-                },
-                rowClass
-                );
-        }
-
-        html += "</table>";
-
-        html +=
-            "<h2>Répartition par type</h2>"
-            "<table>"
-            "<tr><th>Type</th><th>Nombre</th></tr>";
-
-        for (
-            auto it = byType.cbegin();
-            it != byType.cend();
-            ++it
-            ) {
-            appendRow({
-                it.key(),
-                QString::number(it.value())
-            });
-        }
-
-        if (byType.isEmpty()) {
-            html +=
-                "<tr><td colspan='2'>"
-                "Aucune donnée"
-                "</td></tr>";
-        }
-
-        html += "</table>";
-
-        html +=
-            "<h2>Répartition par zone</h2>"
-            "<table>"
-            "<tr><th>Adresse / zone</th><th>Nombre</th></tr>";
-
-        for (
-            auto it = byZone.cbegin();
-            it != byZone.cend();
-            ++it
-            ) {
-            appendRow({
-                it.key(),
-                QString::number(it.value())
-            });
-        }
-
-        if (byZone.isEmpty()) {
-            html +=
-                "<tr><td colspan='2'>"
-                "Aucune donnée"
-                "</td></tr>";
-        }
-
-        html += "</table></body></html>";
-
         {
-            QPdfWriter pdf(path);
-
-            pdf.setTitle(
-                "Rapport de suivi des incidents"
-                );
+            QPdfWriter pdf(&fichier);
+            pdf.setTitle("Fiche de mission — " + reference);
             pdf.setCreator("Smart Fire Station");
             pdf.setResolution(150);
-
-            pdf.setPageSize(
-                QPageSize(QPageSize::A4)
-                );
-            pdf.setPageOrientation(
-                QPageLayout::Landscape
-                );
-            pdf.setPageMargins(
-                QMarginsF(12, 12, 12, 12)
-                );
-
+            pdf.setPageSize(QPageSize(QPageSize::A4));
+            pdf.setPageMargins(QMarginsF(16, 16, 16, 16));
             QTextDocument document;
             document.setHtml(html);
             document.print(&pdf);
         }
-
-        if (
-            QFileInfo(path).exists() &&
-            QFileInfo(path).size() > 0
-            ) {
-            QMessageBox::information(
-                this,
-                "Export terminé",
-                "Rapport PDF enregistré :\n" + path
-                );
-        } else {
-            QMessageBox::warning(
-                this,
-                "Export impossible",
-                "Impossible de créer le rapport PDF."
-                );
+        if (fichier.pos() <= 0 || !fichier.commit()) {
+            QMessageBox::warning(this, "Export impossible", "Le PDF n’a pas pu être enregistré.");
+            return;
         }
+        QMessageBox::information(this, "Fiche de mission", "PDF enregistré :\n" + chemin);
     }
 };
 

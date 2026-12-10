@@ -203,6 +203,5 @@ private:
 
     // Scénario Arduino : contrôle d'entrée du personnel par carte RFID
     Arduino       m_arduinoEntree;          // carte Arduino de l'entrée (port série)
-    QStringList   m_journalEntree;          // historique des entrées
     bool          traiterBadge(const QString &badge, QString &message);
 };

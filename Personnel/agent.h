@@ -69,9 +69,18 @@ public:
     bool modifierMotDePasse(QString id, QString motDePasse);   // mot de passe oublié
     bool supprimer(QString id);                  // Étape 4 : SUPPRIMER
 
+    // Départ en intervention : relie l'agent à l'incident le plus récent (table INTERVENTION)
+    bool enregistrerIntervention(QString id);
+
     // Scénario Arduino (contrôle d'entrée du personnel par carte RFID)
     bool chargerParBadge(QString badge);         // trouve l'agent lié à une carte RFID
     bool changerDisponibilite(QString id, QString disponibilite);   // ex. « En repos » -> « Disponible »
+
+    // Pointage (table POINTAGE) : heure d'entrée et de sortie de la caserne
+    QString pointageOuvert(QString id);          // id du pointage sans sortie ("" si aucun)
+    bool enregistrerEntree(QString id);
+    bool enregistrerSortie(QString idPointage);
+    static QSqlQueryModel *afficherPointages();  // historique des 50 derniers passages
 };
 
 #endif // AGENT_H
