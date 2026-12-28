@@ -1,6 +1,7 @@
 #pragma once
 #include <QMainWindow>
 #include <QDate>
+#include <QDateTime>
 #include <QList>
 #include <QSet>
 #include <QString>
@@ -43,6 +44,8 @@ struct FicheAgent {
     QList<Certification> certs;
     int mois = 0;                   // nombre d'interventions (table INTERVENTION, statistiques)
     QString mdpHash;                // mot de passe chiffré (vide = n'utilise pas l'application)
+    QString badge;                  // carte RFID affectée (vide = aucune)
+    QDateTime entree, sortie;       // dernier passage à l'entrée de la caserne
 };
 
 // Session de formation proposée par un centre (catalogue des formations)
@@ -104,7 +107,8 @@ private slots:
     void exporterStatsPdf();
     void afficherFormations();
     void afficherJournalSms();
-    void ouvrirControleEntree();     // scénario Arduino : contrôle d'entrée du personnel (carte RFID)
+    void basculerLecteur();          // scénario Arduino : activer / désactiver le lecteur de cartes
+    void lireCarte();                // une carte est passée devant le lecteur (message de l'Arduino)
 
 private:
     QWidget *creerSidebar();
@@ -174,6 +178,8 @@ private:
     QComboBox    *cbPoste = nullptr, *cbGrade = nullptr, *cbSpec = nullptr, *cbDispo = nullptr;
     QLineEdit    *edNom = nullptr, *edPrenom = nullptr, *edTel = nullptr, *edMdp = nullptr;
     QLineEdit    *edCin = nullptr;
+    QLineEdit    *edBadge = nullptr;          // carte RFID affectée à l'agent
+    QPushButton  *btnLireBadge = nullptr;     // lire la carte avec le lecteur pour l'affecter
     QFrame       *m_carteFormulaire = nullptr;
     QVBoxLayout  *certsLayout = nullptr;
     QList<CertRow> m_certRows;
@@ -185,6 +191,7 @@ private:
     QComboBox    *cbTri = nullptr, *cbFiltrePoste = nullptr, *cbCritere = nullptr;
     QLineEdit    *edRecherche = nullptr;
     QTableWidget *tblAgents = nullptr;
+    QLabel       *lblPassage = nullptr;       // dernier passage de carte (pointage)
     QVBoxLayout  *alertesLayout = nullptr;
 
     // droits d'accès
@@ -203,5 +210,7 @@ private:
 
     // Scénario Arduino : contrôle d'entrée du personnel par carte RFID
     Arduino       m_arduinoEntree;          // carte Arduino de l'entrée (port série)
+    QPushButton  *btnLecteur = nullptr;     // activer / désactiver le lecteur de cartes
+    bool          m_attenteBadge = false;   // vrai : la prochaine carte lue va dans le formulaire
     bool          traiterBadge(const QString &badge, QString &message);
 };
