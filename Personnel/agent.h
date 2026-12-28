@@ -17,6 +17,8 @@ class Agent
     QString certification;
     QDate   dateObtention, dateEcheance;
     QString motDePasse;            // mot de passe chiffré (SHA-256), vide = pas d'accès
+    QString badge;                 // numéro de la carte RFID affectée (vide = pas de carte)
+    bool    present = false;       // vrai si l'agent est dans la caserne (entré, pas sorti)
     QString erreur;                // message d'Oracle si une requête échoue
 
 public:
@@ -41,6 +43,8 @@ public:
     QDate   getDateObtention() { return dateObtention; }
     QDate   getDateEcheance() { return dateEcheance; }
     QString getMotDePasse() { return motDePasse; }
+    QString getBadge() { return badge; }
+    bool    estPresent() { return present; }
 
     // Setters
     void setId(QString v) { id = v; }
@@ -56,6 +60,7 @@ public:
     void setDateObtention(QDate v) { dateObtention = v; }
     void setDateEcheance(QDate v) { dateEcheance = v; }
     void setMotDePasse(QString v) { motDePasse = v; }
+    void setBadge(QString v) { badge = v; }
 
     QString derniereErreur() { return erreur; }
 
@@ -65,6 +70,7 @@ public:
     bool telephoneExiste(QString telephone, QString saufId);   // contrôle de saisie
     bool cinExiste(QString cin, QString saufId);               // contrôle de saisie
     bool posteExiste(QString poste, QString saufId);           // contrôle : un seul chef
+    bool badgeExiste(QString badge, QString saufId);           // contrôle : une carte par agent
     bool modifier();                             // Étape 3 : MODIFIER
     bool modifierMotDePasse(QString id, QString motDePasse);   // mot de passe oublié
     bool supprimer(QString id);                  // Étape 4 : SUPPRIMER
@@ -76,11 +82,9 @@ public:
     bool chargerParBadge(QString badge);         // trouve l'agent lié à une carte RFID
     bool changerDisponibilite(QString id, QString disponibilite);   // ex. « En repos » -> « Disponible »
 
-    // Pointage (table POINTAGE) : heure d'entrée et de sortie de la caserne
-    QString pointageOuvert(QString id);          // id du pointage sans sortie ("" si aucun)
-    bool enregistrerEntree(QString id);
-    bool enregistrerSortie(QString idPointage);
-    static QSqlQueryModel *afficherPointages();  // historique des 50 derniers passages
+    // Pointage : seulement le DERNIER passage, dans AGENT (derniere_entree, derniere_sortie)
+    bool enregistrerEntree(QString id);          // derniere_entree = maintenant, sortie vidée
+    bool enregistrerSortie(QString id);          // derniere_sortie = maintenant
 };
 
 #endif // AGENT_H

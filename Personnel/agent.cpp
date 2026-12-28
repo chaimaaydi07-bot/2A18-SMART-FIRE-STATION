@@ -41,7 +41,9 @@ QSqlQueryModel *Agent::afficher()
                     "TO_CHAR(a.date_obtention, 'YYYY-MM-DD'), "
                     "TO_CHAR(a.date_echeance, 'YYYY-MM-DD'), a.mot_de_passe, "
                     "(SELECT COUNT(*) FROM INTERVENTION i WHERE i.id_agent = a.id_agent), "
-                    "a.cin "
+                    "a.cin, a.badge, "
+                    "TO_CHAR(a.derniere_entree, 'YYYY-MM-DD HH24:MI:SS'), "
+                    "TO_CHAR(a.derniere_sortie, 'YYYY-MM-DD HH24:MI:SS') "
                     "FROM AGENT a ORDER BY a.id_agent");
     while (model->canFetchMore())       // charger toutes les lignes
         model->fetchMore();
@@ -60,6 +62,9 @@ QSqlQueryModel *Agent::afficher()
     model->setHeaderData(11, Qt::Horizontal, QObject::tr("Mot de passe"));
     model->setHeaderData(12, Qt::Horizontal, QObject::tr("Interventions"));
     model->setHeaderData(13, Qt::Horizontal, QObject::tr("CIN"));
+    model->setHeaderData(14, Qt::Horizontal, QObject::tr("Carte RFID"));
+    model->setHeaderData(15, Qt::Horizontal, QObject::tr("Dernière entrée"));
+    model->setHeaderData(16, Qt::Horizontal, QObject::tr("Dernière sortie"));
 
     erreur = model->lastError().isValid() ? model->lastError().text() : QString();
     return model;
@@ -75,10 +80,10 @@ bool Agent::ajouter()
     // (séquence seq_agent_id + trigger trg_agent_id = auto-incrément).
     query.prepare("INSERT INTO AGENT (nom, prenom, poste, grade, specialite, "
                   "telephone, cin, disponibilite, certification, date_obtention, date_echeance, "
-                  "mot_de_passe) "
+                  "mot_de_passe, badge) "
                   "VALUES (:nom, :prenom, :poste, :grade, :specialite, :telephone, :cin, "
                   ":disponibilite, :certification, TO_DATE(:obtention, 'YYYY-MM-DD'), "
-                  "TO_DATE(:echeance, 'YYYY-MM-DD'), :motDePasse)");
+                  "TO_DATE(:echeance, 'YYYY-MM-DD'), :motDePasse, :badge)");
 
     // Création des variables liées (protection contre l'injection SQL)
     query.bindValue(":nom", nom);
@@ -93,6 +98,7 @@ bool Agent::ajouter()
     query.bindValue(":obtention", texteDate(dateObtention));
     query.bindValue(":echeance", texteDate(dateEcheance));
     query.bindValue(":motDePasse", motDePasse);
+    query.bindValue(":badge", badge);          // vide = NULL (pas de carte)
 
     // exec() envoie la requête pour l'exécuter.
     const bool ok = query.exec();
@@ -135,6 +141,17 @@ bool Agent::posteExiste(QString poste, QString saufId)
     return query.exec() && query.next() && query.value(0).toInt() > 0;
 }
 
+// Contrôle de saisie : vrai si la carte est déjà affectée à un autre agent
+bool Agent::badgeExiste(QString badge, QString saufId)
+{
+    QSqlQuery query;
+    query.prepare("SELECT COUNT(*) FROM AGENT WHERE badge = :badge "
+                  "AND id_agent <> :id");
+    query.bindValue(":badge", badge);
+    query.bindValue(":id", saufId.isEmpty() ? 0 : saufId.toInt());
+    return query.exec() && query.next() && query.value(0).toInt() > 0;
+}
+
 // ======================================================= Étape 3 : MODIFIER
 bool Agent::modifier()
 {
@@ -144,7 +161,7 @@ bool Agent::modifier()
                   "cin = :cin, disponibilite = :disponibilite, certification = :certification, "
                   "date_obtention = TO_DATE(:obtention, 'YYYY-MM-DD'), "
                   "date_echeance = TO_DATE(:echeance, 'YYYY-MM-DD'), "
-                  "mot_de_passe = :motDePasse "
+                  "mot_de_passe = :motDePasse, badge = :badge "
                   "WHERE id_agent = :id");
     query.bindValue(":nom", nom);
     query.bindValue(":prenom", prenom);
@@ -158,6 +175,7 @@ bool Agent::modifier()
     query.bindValue(":obtention", texteDate(dateObtention));
     query.bindValue(":echeance", texteDate(dateEcheance));
     query.bindValue(":motDePasse", motDePasse);
+    query.bindValue(":badge", badge);          // carte affectée (vide = aucune)
     query.bindValue(":id", id.toInt());
 
     const bool ok = query.exec() && query.numRowsAffected() > 0;
@@ -196,7 +214,10 @@ bool Agent::supprimer(QString id)
 bool Agent::chargerParBadge(QString badge)
 {
     QSqlQuery query;
-    query.prepare("SELECT id_agent, nom, prenom, poste, disponibilite "
+    // present = 1 si l'agent est entré et pas encore sorti
+    query.prepare("SELECT id_agent, nom, prenom, poste, disponibilite, "
+                  "CASE WHEN derniere_entree IS NOT NULL AND derniere_sortie IS NULL "
+                  "THEN 1 ELSE 0 END "
                   "FROM AGENT WHERE badge = :badge");
     query.bindValue(":badge", badge.trimmed().toUpper());
 
@@ -213,6 +234,7 @@ bool Agent::chargerParBadge(QString badge)
     prenom        = query.value(2).toString();
     poste         = query.value(3).toString();
     disponibilite = query.value(4).toString();
+    present       = query.value(5).toInt() == 1;
     erreur.clear();
     return true;
 }
@@ -255,58 +277,28 @@ bool Agent::enregistrerIntervention(QString id)
 }
 
 // ============================================================================
-//  Pointage : heure d'entrée et heure de sortie (table POINTAGE)
+//  Pointage : on garde seulement le DERNIER passage de l'agent (table AGENT)
 // ============================================================================
-// Renvoie l'id du pointage « ouvert » de l'agent (entré mais pas encore sorti),
-// ou une chaîne vide s'il n'est pas dans la caserne.
-QString Agent::pointageOuvert(QString id)
-{
-    QSqlQuery query;
-    query.prepare("SELECT id_pointage FROM POINTAGE "
-                  "WHERE id_agent = :id AND heure_sortie IS NULL");
-    query.bindValue(":id", id.toInt());
-    if (!query.exec()) { erreur = query.lastError().text(); return QString(); }
-    erreur.clear();
-    return query.next() ? query.value(0).toString() : QString();
-}
-
-// Entrée : nouvelle ligne avec l'heure actuelle (id_pointage donné par le trigger)
+// Entrée : heure actuelle dans derniere_entree, et la sortie précédente est vidée
+// (derniere_sortie vide = l'agent est dans la caserne)
 bool Agent::enregistrerEntree(QString id)
 {
     QSqlQuery query;
-    query.prepare("INSERT INTO POINTAGE (id_agent, heure_entree) VALUES (:id, SYSDATE)");
+    query.prepare("UPDATE AGENT SET derniere_entree = SYSDATE, derniere_sortie = NULL "
+                  "WHERE id_agent = :id");
     query.bindValue(":id", id.toInt());
-    const bool ok = query.exec();
-    erreur = ok ? QString() : query.lastError().text();
-    return ok;
-}
-
-// Sortie : on complète la ligne ouverte avec l'heure actuelle
-bool Agent::enregistrerSortie(QString idPointage)
-{
-    QSqlQuery query;
-    query.prepare("UPDATE POINTAGE SET heure_sortie = SYSDATE WHERE id_pointage = :id");
-    query.bindValue(":id", idPointage.toInt());
     const bool ok = query.exec() && query.numRowsAffected() > 0;
     erreur = ok ? QString() : query.lastError().text();
     return ok;
 }
 
-// Historique des passages, lu dans la base (jointure POINTAGE - AGENT)
-QSqlQueryModel *Agent::afficherPointages()
+// Sortie : heure actuelle dans derniere_sortie
+bool Agent::enregistrerSortie(QString id)
 {
-    auto *model = new QSqlQueryModel();
-    model->setQuery("SELECT * FROM ("
-                    "  SELECT a.prenom || ' ' || a.nom, a.cin, a.poste, "
-                    "         TO_CHAR(p.heure_entree, 'DD/MM/YYYY HH24:MI:SS'), "
-                    "         NVL(TO_CHAR(p.heure_sortie, 'DD/MM/YYYY HH24:MI:SS'), 'dans la caserne') "
-                    "  FROM POINTAGE p JOIN AGENT a ON a.id_agent = p.id_agent "
-                    "  ORDER BY p.heure_entree DESC, p.id_pointage DESC) "
-                    "WHERE ROWNUM <= 50");
-    model->setHeaderData(0, Qt::Horizontal, "Agent");
-    model->setHeaderData(1, Qt::Horizontal, "CIN");
-    model->setHeaderData(2, Qt::Horizontal, "Poste");
-    model->setHeaderData(3, Qt::Horizontal, "Heure d'entrée");
-    model->setHeaderData(4, Qt::Horizontal, "Heure de sortie");
-    return model;
+    QSqlQuery query;
+    query.prepare("UPDATE AGENT SET derniere_sortie = SYSDATE WHERE id_agent = :id");
+    query.bindValue(":id", id.toInt());
+    const bool ok = query.exec() && query.numRowsAffected() > 0;
+    erreur = ok ? QString() : query.lastError().text();
+    return ok;
 }
