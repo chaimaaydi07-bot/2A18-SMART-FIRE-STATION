@@ -233,33 +233,6 @@ bool Agent::chargerParBadge(QString badge)
 
 // Maram : une entrée sans sortie signifie que le prochain passage est une sortie.
 // Dans un même UPDATE, les deux expressions utilisent les anciennes valeurs.
-bool Agent::enregistrerPassage(const QString &carte)
-{
-    QSqlQuery q;
-    if (!q.prepare(
-            "UPDATE AGENT SET "
-            "date_entree = CASE WHEN date_entree IS NOT NULL AND date_sortie IS NULL "
-            "                   THEN date_entree ELSE SYSDATE END, "
-            "date_sortie = CASE WHEN date_entree IS NOT NULL AND date_sortie IS NULL "
-            "                   THEN SYSDATE ELSE NULL END "
-            "WHERE id_agent = :id AND badge = :carte AND disponibilite <> 'En congé' "
-            "AND (date_entree IS NULL OR date_sortie IS NOT NULL OR date_entree <= SYSDATE)")) {
-        erreur = q.lastError().text();
-        return false;
-    }
-    q.bindValue(":id", id.toLongLong());
-    q.bindValue(":carte", carte.trimmed().toUpper());
-    if (!q.exec()) {
-        erreur = q.lastError().text();
-        return false;
-    }
-    if (q.numRowsAffected() != 1) {
-        erreur = "Aucun passage confirmé pour cette carte.";
-        return false;
-    }
-    erreur.clear();
-    return true;
-}
 
 // Met à jour la disponibilité d'un agent (ex. « En repos » -> « Disponible » à son arrivée)
 bool Agent::changerDisponibilite(QString id, QString disponibilite)
