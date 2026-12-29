@@ -18,6 +18,8 @@ public:
     int getIdAgent() const { return idAgent; }
     QDate getDateInscription() const { return dateInscription; }
 
+    static bool associerBadge(int idAgent, const QString &badge);
+    static bool marquerPresenceParBadge(int idFormation, const QString &badge);
     bool ajouter();
     bool modifier();
     bool supprimer();

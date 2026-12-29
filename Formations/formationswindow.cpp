@@ -955,6 +955,22 @@ void FormationsWindow::on_gestionInscriptions()
     actions->addWidget(fermer);
     layout->addLayout(actions);
 
+    auto *ligneRFID = new QHBoxLayout;
+    auto *portsRFID = new QComboBox;
+    auto *connexionRFID = new QPushButton("Connecter RFID");
+    auto *associationRFID = new QPushButton("Associer le badge sélectionné");
+    associationRFID->setEnabled(false);
+    for (const auto &port : QSerialPortInfo::availablePorts())
+        portsRFID->addItem(port.portName());
+    ligneRFID->addWidget(new QLabel("Port RFID :"));
+    ligneRFID->addWidget(portsRFID);
+    ligneRFID->addWidget(connexionRFID);
+    ligneRFID->addWidget(associationRFID);
+    layout->addLayout(ligneRFID);
+    QSerialPort lecteurRFID;
+    QByteArray tamponRFID;
+    int agentAssociation = 0;
+
     auto rafraichirInscriptions = [&]() {
         QSqlQueryModel *model = Inscription().afficher();
         tableInscriptions->setRowCount(0);
@@ -985,6 +1001,65 @@ void FormationsWindow::on_gestionInscriptions()
             etat->setText(QString("%1 inscription(s) chargée(s) depuis Oracle.").arg(model->rowCount()));
         delete model;
     };
+
+    connect(connexionRFID, &QPushButton::clicked, &dlg, [&] {
+        if (lecteurRFID.isOpen()) {
+            lecteurRFID.close();
+            tamponRFID.clear();
+            agentAssociation = 0;
+            connexionRFID->setText("Connecter RFID");
+            associationRFID->setEnabled(false);
+            portsRFID->setEnabled(true);
+            return;
+        }
+        if (portsRFID->currentText().isEmpty()) {
+            for (const auto &port : QSerialPortInfo::availablePorts())
+                portsRFID->addItem(port.portName());
+        }
+        if (portsRFID->currentText().isEmpty()) {
+            etat->setText("Aucun port RFID disponible.");
+            return;
+        }
+        lecteurRFID.setPortName(portsRFID->currentText());
+        lecteurRFID.setBaudRate(QSerialPort::Baud9600);
+        if (!lecteurRFID.open(QIODevice::ReadWrite)) {
+            etat->setText(lecteurRFID.errorString());
+            return;
+        }
+        connexionRFID->setText("Déconnecter RFID");
+        associationRFID->setEnabled(true);
+        portsRFID->setEnabled(false);
+        etat->setText("Lecteur RFID connecté.");
+    });
+    connect(associationRFID, &QPushButton::clicked, &dlg, [&] {
+        const int row = tableInscriptions->currentRow();
+        auto *item = tableInscriptions->item(row, 1);
+        if (!item || tableInscriptions->selectedItems().isEmpty()) {
+            etat->setText("Sélectionnez une inscription dans le tableau.");
+            return;
+        }
+        agentAssociation = item->data(Qt::UserRole).toInt();
+        etat->setText("Présentez le badge de l'agent sélectionné.");
+    });
+    connect(&lecteurRFID, &QSerialPort::readyRead, &dlg, [&] {
+        tamponRFID += lecteurRFID.readAll();
+        if (tamponRFID.size() > 4096) { tamponRFID.clear(); return; }
+        int fin;
+        while ((fin = tamponRFID.indexOf('\n')) >= 0) {
+            const QByteArray ligne = tamponRFID.left(fin).trimmed();
+            tamponRFID.remove(0, fin + 1);
+            if (!ligne.startsWith("BADGE:")) continue;
+            const QString badge = QString::fromLatin1(ligne.mid(6)).trimmed().toUpper();
+            const bool association = agentAssociation > 0;
+            const bool ok = association ? Inscription::associerBadge(agentAssociation, badge)
+                : Inscription::marquerPresenceParBadge(formationChoisie->currentData().toInt(), badge);
+            agentAssociation = 0;
+            etat->setText(ok ? (association ? "Badge associé." : "Présence enregistrée.")
+                             : Inscription::derniereErreur());
+            lecteurRFID.write(ok ? (association ? "BADGE_ASSOCIE\n" : "PRESENCE_OK\n") : "PRESENCE_REFUS\n");
+            if (ok) rafraichirInscriptions();
+        }
+    });
 
     connect(tableInscriptions, &QTableWidget::itemSelectionChanged, &dlg, [&]() {
         const int row = tableInscriptions->currentRow();

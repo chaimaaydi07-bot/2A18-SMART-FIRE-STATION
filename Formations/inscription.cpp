@@ -4,6 +4,7 @@
 #include <QSqlQuery>
 #include <QVariant>
 #include <QDebug>
+#include <QRegularExpression>
 #include <utility>
 
 static QString g_erreurInscription;
@@ -23,6 +24,62 @@ static bool executerInscription(QSqlQuery &query)
     if (!query.exec()) {
         g_erreurInscription = query.lastError().text();
         qDebug().noquote() << "[INSCRIPTION SQL ERREUR]" << g_erreurInscription;
+        return false;
+    }
+    return true;
+}
+
+static bool badgeValide(const QString &badge)
+{
+    static const QRegularExpression format(QStringLiteral("^[0-9A-F]{4,20}$"));
+    return format.match(badge).hasMatch();
+}
+
+bool Inscription::associerBadge(int idAgent, const QString &badge)
+{
+    g_erreurInscription.clear();
+    const QString uid = badge.trimmed().toUpper();
+    if (idAgent <= 0 || !badgeValide(uid)) {
+        g_erreurInscription = "Badge ou agent invalide.";
+        return false;
+    }
+    if (!QSqlDatabase::database().isOpen()) {
+        g_erreurInscription = "Connexion Oracle non ouverte.";
+        return false;
+    }
+    QSqlQuery q;
+    q.prepare("UPDATE AGENT SET BADGE=:badge WHERE ID_AGENT=:agent");
+    q.bindValue(":badge", uid);
+    q.bindValue(":agent", idAgent);
+    if (!executerInscription(q)) return false;
+    if (q.numRowsAffected() == 0) {
+        g_erreurInscription = "Agent introuvable.";
+        return false;
+    }
+    return true;
+}
+
+bool Inscription::marquerPresenceParBadge(int idFormation, const QString &badge)
+{
+    g_erreurInscription.clear();
+    const QString uid = badge.trimmed().toUpper();
+    if (idFormation <= 0 || !badgeValide(uid)) {
+        g_erreurInscription = "Badge ou formation invalide.";
+        return false;
+    }
+    if (!QSqlDatabase::database().isOpen()) {
+        g_erreurInscription = "Connexion Oracle non ouverte.";
+        return false;
+    }
+    QSqlQuery q;
+    q.prepare("UPDATE INSCRIRE SET PRESENCE='Présent' WHERE ID=:formation "
+              "AND STATUT_INSCRIPTION IN ('Inscrit','Confirmé') "
+              "AND ID_AGENT IN (SELECT ID_AGENT FROM AGENT WHERE UPPER(BADGE)=:badge)");
+    q.bindValue(":formation", idFormation);
+    q.bindValue(":badge", uid);
+    if (!executerInscription(q)) return false;
+    if (q.numRowsAffected() == 0) {
+        g_erreurInscription = "Badge inconnu ou inscription non autorisée.";
         return false;
     }
     return true;
