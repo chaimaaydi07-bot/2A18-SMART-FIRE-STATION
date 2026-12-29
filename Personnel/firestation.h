@@ -45,7 +45,6 @@ struct FicheAgent {
     int mois = 0;                   // nombre d'interventions (table INTERVENTION, statistiques)
     QString mdpHash;                // mot de passe chiffré (vide = n'utilise pas l'application)
     QString badge;                  // carte RFID affectée (vide = aucune)
-    QDateTime entree, sortie;       // dernier passage à l'entrée de la caserne
 };
 
 // Session de formation proposée par un centre (catalogue des formations)

@@ -18,7 +18,6 @@ class Agent
     QDate   dateObtention, dateEcheance;
     QString motDePasse;            // mot de passe chiffré (SHA-256), vide = pas d'accès
     QString badge;                 // numéro de la carte RFID affectée (vide = pas de carte)
-    bool    present = false;       // vrai si l'agent est dans la caserne (entré, pas sorti)
     QString erreur;                // message d'Oracle si une requête échoue
 
 public:
@@ -44,7 +43,6 @@ public:
     QDate   getDateEcheance() { return dateEcheance; }
     QString getMotDePasse() { return motDePasse; }
     QString getBadge() { return badge; }
-    bool    estPresent() { return present; }
 
     // Setters
     void setId(QString v) { id = v; }
@@ -82,9 +80,6 @@ public:
     bool chargerParBadge(QString badge);         // trouve l'agent lié à une carte RFID
     bool changerDisponibilite(QString id, QString disponibilite);   // ex. « En repos » -> « Disponible »
 
-    // Pointage : seulement le DERNIER passage, dans AGENT (derniere_entree, derniere_sortie)
-    bool enregistrerEntree(QString id);          // derniere_entree = maintenant, sortie vidée
-    bool enregistrerSortie(QString id);          // derniere_sortie = maintenant
 };
 
 #endif // AGENT_H
