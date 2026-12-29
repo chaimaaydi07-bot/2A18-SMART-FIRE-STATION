@@ -78,6 +78,7 @@ public:
 
     // Scénario Arduino (contrôle d'entrée du personnel par carte RFID)
     bool chargerParBadge(QString badge);         // trouve l'agent lié à une carte RFID
+    bool enregistrerPassage(const QString &carte);  // Maram : dates dans AGENT
     bool changerDisponibilite(QString id, QString disponibilite);   // ex. « En repos » -> « Disponible »
 
 };
