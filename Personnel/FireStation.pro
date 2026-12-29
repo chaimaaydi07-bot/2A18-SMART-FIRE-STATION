@@ -55,3 +55,4 @@ RESOURCES += ../Formations/formations_resources.qrc
 QT += serialport
 SOURCES += ../Incidents/arduino.cpp
 HEADERS += ../Incidents/arduino.h
+SOURCES += passage.cpp

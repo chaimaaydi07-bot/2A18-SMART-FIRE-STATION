@@ -8,6 +8,8 @@
 #endif
 
 #include <QApplication>
+#include <QSqlDatabase>
+#include <QSqlError>
 #include <QSqlQueryModel>
 #include <QComboBox>
 #include <QDateEdit>
@@ -2353,14 +2355,31 @@ bool FireStation::traiterBadge(const QString &badge, QString &message)
         message = nomComplet + " est en congé : accès refusé.";
         return false;
     }
+    // Maram : valider ensemble la prise de service et les dates de passage.
+    QSqlDatabase db = QSqlDatabase::database();
+    if (!db.transaction()) {
+        message = "Erreur de la base : " + db.lastError().text();
+        return false;
+    }
     // Prise de service : un agent « En repos » qui arrive devient « Disponible »
     QString detail;
     if (agent.getDisponibilite() == "En repos") {
         if (!agent.changerDisponibilite(agent.getId(), "Disponible")) {
+            db.rollback();
             message = "Erreur de la base : " + agent.derniereErreur();
             return false;
         }
         detail = ", prise de service (« En repos » → « Disponible »)";
+    }
+    if (!agent.enregistrerPassage(badge)) {
+        message = "Passage non enregistré : " + agent.derniereErreur();
+        db.rollback();
+        return false;
+    }
+    if (!db.commit()) {
+        message = "Passage non confirmé : " + db.lastError().text();
+        db.rollback();
+        return false;
     }
     message = nomComplet + " : accès autorisé à " + heure + detail + ".";
     return true;

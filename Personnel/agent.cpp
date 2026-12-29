@@ -231,6 +231,9 @@ bool Agent::chargerParBadge(QString badge)
     return true;
 }
 
+// Maram : une entrée sans sortie signifie que le prochain passage est une sortie.
+// Dans un même UPDATE, les deux expressions utilisent les anciennes valeurs.
+
 // Met à jour la disponibilité d'un agent (ex. « En repos » -> « Disponible » à son arrivée)
 bool Agent::changerDisponibilite(QString id, QString disponibilite)
 {
