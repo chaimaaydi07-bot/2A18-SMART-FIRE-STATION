@@ -1,5 +1,10 @@
 #include "formationswindow.h"
 #include <QMessageBox>
+#include <QSerialPort>
+#include <QSerialPortInfo>
+#include <QTimer>
+#include <QShowEvent>
+#include <QHideEvent>
 #include <QFileDialog>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -199,6 +204,7 @@ QWidget* FormationsWindow::construireFormulaire()
     st->setObjectName("sousTitre");
     l->addWidget(t);
     l->addWidget(st);
+    l->addWidget(creerCapteur());
 
     leTitre = new QLineEdit;
     leTitre->setPlaceholderText("Ex. Premiers secours PSC1");
@@ -1044,4 +1050,206 @@ void FormationsWindow::on_gestionInscriptions()
 
     rafraichirInscriptions();
     dlg.exec();
+}
+
+
+// MQ-2 monitor. The serial port is released when leaving the Formations page.
+QWidget *FormationsWindow::creerCapteur()
+{
+    auto *zone = new QWidget;
+    auto *col = new QVBoxLayout(zone);
+    col->setContentsMargins(0, 0, 0, 0);
+    auto *ligne = new QHBoxLayout;
+    portsCapteur = new QComboBox;
+    boutonCapteur = new QPushButton("Connecter");
+    ligne->addWidget(portsCapteur, 1);
+    ligne->addWidget(boutonCapteur);
+    col->addLayout(ligne);
+    etatCapteur = new QLabel("MQ-2 : deconnecte");
+    etatCapteur->setWordWrap(true);
+    col->addWidget(etatCapteur);
+    boutonTestCapteur = new QPushButton("Tester l'alerte");
+    boutonTestCapteur->setToolTip("Test de liaison USB avec Arduino, sans fumee.");
+    boutonTestCapteur->setEnabled(false);
+    col->addWidget(boutonTestCapteur);
+    delaiTestCapteur = new QTimer(this);
+    delaiTestCapteur->setSingleShot(true);
+    delaiTestCapteur->setInterval(3000);
+    connect(boutonTestCapteur, &QPushButton::clicked, this, &FormationsWindow::testerLiaisonCapteur);
+    connect(delaiTestCapteur, &QTimer::timeout, this, [this] {
+        terminerTestCapteur();
+        etatCapteur->setText("MQ-2 : aucune reponse au test USB");
+    });
+    portCapteur = new QSerialPort(this);
+    surveillanceCapteur = new QTimer(this);
+    surveillanceCapteur->setInterval(3000);
+    connect(surveillanceCapteur, &QTimer::timeout, this, [this] {
+        if (!portCapteur->isOpen()) {
+            actualiserPorts();
+            if (autoCapteur && portsCapteur->count() == 1)
+                connecterCapteur();
+        }
+    });
+    connect(boutonCapteur, &QPushButton::clicked, this, [this] {
+        if (portCapteur->isOpen()) {
+            autoCapteur = false;
+            deconnecterCapteur();
+        } else {
+            autoCapteur = true;
+            if (portsCapteur->count() == 0) actualiserPorts();
+            connecterCapteur();
+        }
+    });
+    connect(portCapteur, &QSerialPort::readyRead, this, &FormationsWindow::lireCapteur);
+    connect(portCapteur, &QSerialPort::errorOccurred, this, [this](QSerialPort::SerialPortError e) {
+        if (e == QSerialPort::ResourceError) {
+            deconnecterCapteur();
+            etatCapteur->setText("MQ-2 : liaison interrompue");
+        }
+    });
+    return zone;
+}
+
+void FormationsWindow::actualiserPorts()
+{
+    const QString avant = portsCapteur->currentData().toString();
+    portsCapteur->clear();
+    for (const auto &info : QSerialPortInfo::availablePorts())
+        portsCapteur->addItem(info.portName() + " - " + info.description(), info.portName());
+    int index = portsCapteur->findData(avant);
+    if (index >= 0) portsCapteur->setCurrentIndex(index);
+    if (portsCapteur->count() == 0)
+        etatCapteur->setText("MQ-2 : aucun port serie detecte");
+}
+
+void FormationsWindow::connecterCapteur()
+{
+    if (portCapteur->isOpen()) return;
+    const QString nom = portsCapteur->currentData().toString();
+    if (nom.isEmpty()) return;
+    portCapteur->setPortName(nom);
+    portCapteur->setBaudRate(QSerialPort::Baud9600);
+    if (!portCapteur->open(QIODevice::ReadWrite)) {
+        etatCapteur->setText("MQ-2 : " + portCapteur->errorString());
+        return;
+    }
+    tamponCapteur.clear();
+    alerteCapteur = false;
+    capteurIdentifie = false;
+    boutonTestCapteur->setEnabled(false);
+    boutonCapteur->setText("Deconnecter");
+    portsCapteur->setEnabled(false);
+    etatCapteur->setText("MQ-2 : " + nom + " connecte, attente du capteur");
+}
+
+void FormationsWindow::deconnecterCapteur()
+{
+    if (portCapteur && portCapteur->isOpen()) portCapteur->close();
+    tamponCapteur.clear();
+    alerteCapteur = false;
+    capteurIdentifie = false;
+    if (boutonTestCapteur) boutonTestCapteur->setEnabled(false);
+    if (delaiTestCapteur) delaiTestCapteur->stop();
+    reponseTestAttendue.clear();
+    if (messageTestCapteur) messageTestCapteur->close();
+    if (messageCapteur) messageCapteur->close();
+    if (boutonCapteur) boutonCapteur->setText("Connecter");
+    if (portsCapteur) portsCapteur->setEnabled(true);
+    if (etatCapteur) etatCapteur->setText("MQ-2 : deconnecte");
+}
+
+void FormationsWindow::testerLiaisonCapteur()
+{
+    if (!portCapteur->isOpen() || !capteurIdentifie || !reponseTestAttendue.isEmpty())
+        return;
+    const QByteArray numero = QByteArray::number(++numeroTestCapteur);
+    const QByteArray commande = "MQ2:TEST:" + numero + "\n";
+    reponseTestAttendue = "MQ2:TEST_OK:" + numero;
+    boutonTestCapteur->setEnabled(false);
+    if (portCapteur->write(commande) != commande.size()) {
+        terminerTestCapteur();
+        etatCapteur->setText("MQ-2 : envoi du test USB impossible");
+        return;
+    }
+    delaiTestCapteur->start();
+    etatCapteur->setText("MQ-2 : test USB en cours");
+}
+
+void FormationsWindow::terminerTestCapteur()
+{
+    delaiTestCapteur->stop();
+    reponseTestAttendue.clear();
+    boutonTestCapteur->setEnabled(portCapteur->isOpen() && capteurIdentifie);
+}
+
+void FormationsWindow::afficherAlerteCapteur()
+{
+    if (!portCapteur || !portCapteur->isOpen()) return;
+    if (messageTestCapteur) messageTestCapteur->close();
+    if (messageCapteur) return;
+    auto *message = new QMessageBox(QMessageBox::Warning, "MQ-2",
+        "Smoke / gas detected", QMessageBox::Ok, this);
+    message->setAttribute(Qt::WA_DeleteOnClose);
+    messageCapteur = message;
+    message->open();
+}
+
+void FormationsWindow::lireCapteur()
+{
+    tamponCapteur += portCapteur->readAll();
+    if (tamponCapteur.size() > 4096) {
+        tamponCapteur.clear();
+        return;
+    }
+    int fin;
+    while ((fin = tamponCapteur.indexOf('\n')) >= 0) {
+        QByteArray ligne = tamponCapteur.left(fin).trimmed();
+        tamponCapteur.remove(0, fin + 1);
+        if (!reponseTestAttendue.isEmpty() && ligne == reponseTestAttendue && portCapteur->isOpen()) {
+            terminerTestCapteur();
+            if (!messageCapteur && !messageTestCapteur) {
+                auto *message = new QMessageBox(QMessageBox::Information, "Test liaison MQ-2",
+                    "Smoke / gas detected",
+                    QMessageBox::Ok, this);
+                message->setAttribute(Qt::WA_DeleteOnClose);
+                messageTestCapteur = message;
+                message->open();
+            }
+            continue;
+        }
+        if (ligne == "MQ2:WARMUP" || ligne == "MQ2:CLEAR" || ligne == "MQ2:ALERT") {
+            capteurIdentifie = true;
+            boutonTestCapteur->setEnabled(reponseTestAttendue.isEmpty());
+        }
+        if (ligne == "MQ2:WARMUP") {
+            etatCapteur->setText("MQ-2 : prechauffage");
+        } else if (ligne == "MQ2:CLEAR") {
+            alerteCapteur = false;
+            etatCapteur->setText("MQ-2 : surveillance active");
+        } else if (ligne == "MQ2:ALERT") {
+            etatCapteur->setText("MQ-2 : Smoke / gas detected");
+            if (!alerteCapteur) {
+                alerteCapteur = true;
+                afficherAlerteCapteur();
+            }
+        }
+    }
+}
+
+void FormationsWindow::showEvent(QShowEvent *event)
+{
+    QMainWindow::showEvent(event);
+    if (!portCapteur) return;
+    autoCapteur = true;
+    actualiserPorts();
+    if (portsCapteur->count() == 1) connecterCapteur();
+    surveillanceCapteur->start();
+}
+
+void FormationsWindow::hideEvent(QHideEvent *event)
+{
+    if (surveillanceCapteur) surveillanceCapteur->stop();
+    deconnecterCapteur();
+    if (messageCapteur) messageCapteur->close();
+    QMainWindow::hideEvent(event);
 }

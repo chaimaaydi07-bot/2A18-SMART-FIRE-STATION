@@ -12,6 +12,14 @@
 #include <QList>
 #include <QStringList>
 #include <QAbstractItemModel>
+#include <QPointer>
+#include <QByteArray>
+
+class QSerialPort;
+class QTimer;
+class QShowEvent;
+class QHideEvent;
+class QMessageBox;
 
 #include <QtCharts/QChartView>
 #include "formation.h"
@@ -23,6 +31,10 @@ class FormationsWindow : public QMainWindow
 public:
     explicit FormationsWindow(QWidget *parent = nullptr);
     void setModeApercu(bool actif);   // true = pas de base Oracle : donnees de demonstration
+
+protected:
+    void showEvent(QShowEvent *event) override;
+    void hideEvent(QHideEvent *event) override;
 
 private slots:
     void on_ajouter();
@@ -38,6 +50,30 @@ private slots:
     void on_gestionInscriptions();
 
 private:
+    QWidget *creerCapteur();
+    void actualiserPorts();
+    void connecterCapteur();
+    void deconnecterCapteur();
+    void lireCapteur();
+    void afficherAlerteCapteur();
+    void testerLiaisonCapteur();
+    void terminerTestCapteur();
+    QPushButton *boutonTestCapteur = nullptr;
+    QTimer *delaiTestCapteur = nullptr;
+    QByteArray reponseTestAttendue;
+    quint32 numeroTestCapteur = 0;
+    bool capteurIdentifie = false;
+    QPointer<QMessageBox> messageTestCapteur;
+    QSerialPort *portCapteur = nullptr;
+    QTimer *surveillanceCapteur = nullptr;
+    QComboBox *portsCapteur = nullptr;
+    QPushButton *boutonCapteur = nullptr;
+    QLabel *etatCapteur = nullptr;
+    QByteArray tamponCapteur;
+    bool alerteCapteur = false;
+    bool autoCapteur = true;
+    QPointer<QMessageBox> messageCapteur;
+
     void construireUI();
     QWidget* construireFormulaire();
     QWidget* construireListe();
