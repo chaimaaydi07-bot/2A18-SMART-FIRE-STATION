@@ -5,8 +5,8 @@
 //    SDA->10  SCK->13  MOSI->11  MISO->12  IRQ->rien  GND->GND  RST->9  3.3V->3.3V
 //  Bibliothèque : MFRC522 (GithubCommunity)
 //
-//  Côté Qt, le numéro reçu est cherché dans AGENT.badge, puis l'heure
-//  d'entrée ou de sortie est enregistrée dans la table POINTAGE.
+//  Côté Qt, le numéro reçu est cherché dans AGENT.badge : agent connu et
+//  pas en congé -> "OUVRIR", sinon -> "REFUS".
 // ============================================================================
 #include <Arduino.h>
 #include <SPI.h>

@@ -111,13 +111,6 @@ const QMap<QString, QStringList> ACCES = {
     };
 
 bool estOperationnel(const QString &poste) { return POSTES_OPERATIONNELS.contains(poste); }
-// Heure d'un passage de carte : « 14:05 » si c'est aujourd'hui, sinon « 10/12 14:05 »
-QString heurePassage(const QDateTime &t)
-{
-    if (!t.isValid()) return "—";
-    return t.date() == QDate::currentDate() ? t.toString("HH:mm") : t.toString("dd/MM HH:mm");
-}
-
 bool aUnGrade(const QString &poste)        { return poste != "Administratif"; }
 
 int ordreDispo(const QString &d)
@@ -690,10 +683,10 @@ FireStation::FireStation(QWidget *parent) : QMainWindow(parent)
     auto *btnStats = new QPushButton("Statistiques");
     auto *btnForm = new QPushButton("Formations recommandées");
     auto *btnSms = new QPushButton("Journal SMS");
-    // Scénario Arduino : le pointage se fait directement sur cette page
+    // Scénario Arduino : contrôle d'entrée, directement sur cette page
     btnLecteur = new QPushButton("Lecteur de cartes : désactivé");
-    btnLecteur->setToolTip("Activer le lecteur RFID : chaque carte passée enregistre "
-                           "l'entrée ou la sortie de l'agent");
+    btnLecteur->setToolTip("Activer le lecteur RFID : chaque carte passée est vérifiée "
+                           "dans la base, puis la porte s'ouvre ou reste fermée");
     for (QPushButton *b : {btnStats, btnForm, btnSms, btnPdf, btnLecteur}) {
         b->setObjectName("secondaire");
         b->setCursor(Qt::PointingHandCursor);
@@ -1105,7 +1098,7 @@ QWidget *FireStation::creerListe()
     // Toutes les informations sont affichées, regroupées sur deux lignes par case
     tblAgents = new QTableWidget(0, 7);
     tblAgents->setHorizontalHeaderLabels({"CIN", "AGENT", "POSTE · GRADE · SPÉCIALITÉ",
-                                          "CERTIFICATION", "DISPONIBILITÉ", "PRÉSENCE", "ACTIONS"});
+                                          "CERTIFICATION", "DISPONIBILITÉ", "CARTE RFID", "ACTIONS"});
     tblAgents->verticalHeader()->hide();
     tblAgents->setShowGrid(true);
     new CoinsArrondis(tblAgents, 10);
@@ -1344,8 +1337,6 @@ void FireStation::chargerAgents()
         a.mois = model->data(model->index(r, 12)).toInt();
         a.cin = v(13);
         a.badge  = v(14);
-        a.entree = QDateTime::fromString(v(15), "yyyy-MM-dd HH:mm:ss");
-        a.sortie = QDateTime::fromString(v(16), "yyyy-MM-dd HH:mm:ss");
         m_agents.append(a);
     }
     delete model;
@@ -1876,10 +1867,7 @@ QPushButton#ficheBtn2:hover { background: #fff1f2; }
                                                    {"SPÉCIALITÉ", a.specialite.isEmpty() ? "—" : a.specialite},
                                                    {"INTERVENTIONS", QString::number(a.mois)},
                                                    {"ACCÈS À L'APPLICATION", acces ? "Oui — " + ACCES.value(a.poste).join(", ") : "Non"},
-                                                   {"CARTE RFID", a.badge.isEmpty() ? "Aucune" : a.badge},
-                                                   {"DERNIÈRE ENTRÉE", a.entree.isValid() ? a.entree.toString("dd/MM/yyyy HH:mm:ss") : "—"},
-                                                   {"DERNIÈRE SORTIE", a.sortie.isValid() ? a.sortie.toString("dd/MM/yyyy HH:mm:ss")
-                                                                                          : (a.entree.isValid() ? "Dans la caserne" : "—")}};
+                                                   {"CARTE RFID", a.badge.isEmpty() ? "Aucune" : a.badge}};
     for (int k = 0; k < infos.size(); ++k) {
         auto *bloc = new QVBoxLayout;
         bloc->setSpacing(3);
@@ -2113,14 +2101,11 @@ void FireStation::rafraichir()
         disp->setFont(fd);
         tblAgents->setItem(r, 4, disp);
 
-        // Présence : dernier passage de carte (colonnes derniere_entree / derniere_sortie)
-        if (!a->entree.isValid())
-            deuxLignes(5, "—", a->badge.isEmpty() ? "pas de carte" : "jamais pointé");
-        else if (!a->sortie.isValid())
-            deuxLignes(5, "Dans la caserne", "Entrée " + heurePassage(a->entree), "#1e7a3c");
+        // Carte RFID affectée à l'agent (contrôle d'entrée)
+        if (a->badge.isEmpty())
+            deuxLignes(5, "—", "pas de carte");
         else
-            deuxLignes(5, "Sorti", "Entrée " + heurePassage(a->entree)
-                                       + "  ·  Sortie " + heurePassage(a->sortie));
+            deuxLignes(5, a->badge, "carte affectée", "#1e7a3c");
 
         auto *w = new QWidget;
         auto *hl = new QHBoxLayout(w);
@@ -2346,9 +2331,9 @@ void FireStation::afficherJournalSms()
 //  Arduino -> Qt : "BADGE:<numéro>"  (l'agent passe sa carte RFID à l'entrée)
 //  Qt      -> Arduino : "OUVRIR" ou "REFUS"  (la porte d'entrée s'ouvre ou non)
 //
-//  Ma partie : identifier l'agent dans la table AGENT, refuser une carte inconnue
-//  ou un agent en congé, et enregistrer sa prise de service
-//  (« En repos » -> « Disponible »).
+//  Ma partie : identifier l'agent grâce à sa carte (AGENT.badge), refuser une carte
+//  inconnue ou un agent en congé, et enregistrer sa prise de service
+//  (« En repos » -> « Disponible »). L'heure d'entrée / de sortie est la partie de Maram.
 // ============================================================================
 bool FireStation::traiterBadge(const QString &badge, QString &message)
 {
@@ -2363,39 +2348,26 @@ bool FireStation::traiterBadge(const QString &badge, QString &message)
                                + " (" + agent.getPoste() + ")";
     const QString heure = QTime::currentTime().toString("HH:mm:ss");
 
-    // 1) L'agent est déjà dans la caserne (entré, pas encore sorti) : ce passage est sa SORTIE
-    if (agent.estPresent()) {
-        if (!agent.enregistrerSortie(agent.getId())) {
-            message = "Erreur de la base : " + agent.derniereErreur();
-            return false;
-        }
-        message = nomComplet + " : sortie enregistrée à " + heure + ".";
-        return true;
-    }
-
-    // 2) Sinon c'est une ENTRÉE : contrôles avant d'ouvrir la porte
+    // Contrôle d'accès : un agent en congé ne peut pas entrer
     if (agent.getDisponibilite() == "En congé") {
-        message = nomComplet + " est en congé : entrée refusée.";
+        message = nomComplet + " est en congé : accès refusé.";
         return false;
     }
+    // Prise de service : un agent « En repos » qui arrive devient « Disponible »
     QString detail;
-    if (agent.getDisponibilite() == "En repos") {     // prise de service
+    if (agent.getDisponibilite() == "En repos") {
         if (!agent.changerDisponibilite(agent.getId(), "Disponible")) {
             message = "Erreur de la base : " + agent.derniereErreur();
             return false;
         }
         detail = ", prise de service (« En repos » → « Disponible »)";
     }
-    if (!agent.enregistrerEntree(agent.getId())) {
-        message = "Erreur de la base : " + agent.derniereErreur();
-        return false;
-    }
-    message = nomComplet + " : entrée enregistrée à " + heure + detail + ".";
+    message = nomComplet + " : accès autorisé à " + heure + detail + ".";
     return true;
 }
 
 // Bouton « Lecteur de cartes » : ouvre ou ferme la liaison série avec l'Arduino
-// (premier port trouvé, ex. COM3). Le pointage se fait ensuite sur cette page.
+// (premier port trouvé, ex. COM3). Le contrôle d'entrée se fait ensuite sur cette page.
 void FireStation::basculerLecteur()
 {
     if (m_arduinoEntree.getserial()->isOpen()) {
@@ -2441,7 +2413,7 @@ void FireStation::lireCarte()
             continue;
         }
 
-        // b) Pointage : base de données (AGENT), puis réponse à l'Arduino (porte)
+        // b) Contrôle d'entrée : base de données (AGENT), puis réponse à l'Arduino (porte)
         QString message;
         const bool ok = traiterBadge(badge, message);
         m_arduinoEntree.write_to_arduino(ok ? "OUVRIR" : "REFUS");
@@ -2450,7 +2422,7 @@ void FireStation::lireCarte()
                                      : "color:#b3211c; font-weight:bold;");
         lblPassage->show();
 
-        chargerAgents();          // relire AGENT : la colonne PRÉSENCE se met à jour
+        chargerAgents();          // relire AGENT (la disponibilité peut avoir changé)
         rafraichir();
         for (const FicheAgent &a : m_agents)
             if (a.badge == badge) { surlignerLigne(tblAgents, a.cin); break; }

@@ -41,9 +41,7 @@ QSqlQueryModel *Agent::afficher()
                     "TO_CHAR(a.date_obtention, 'YYYY-MM-DD'), "
                     "TO_CHAR(a.date_echeance, 'YYYY-MM-DD'), a.mot_de_passe, "
                     "(SELECT COUNT(*) FROM INTERVENTION i WHERE i.id_agent = a.id_agent), "
-                    "a.cin, a.badge, "
-                    "TO_CHAR(a.derniere_entree, 'YYYY-MM-DD HH24:MI:SS'), "
-                    "TO_CHAR(a.derniere_sortie, 'YYYY-MM-DD HH24:MI:SS') "
+                    "a.cin, a.badge "
                     "FROM AGENT a ORDER BY a.id_agent");
     while (model->canFetchMore())       // charger toutes les lignes
         model->fetchMore();
@@ -63,8 +61,6 @@ QSqlQueryModel *Agent::afficher()
     model->setHeaderData(12, Qt::Horizontal, QObject::tr("Interventions"));
     model->setHeaderData(13, Qt::Horizontal, QObject::tr("CIN"));
     model->setHeaderData(14, Qt::Horizontal, QObject::tr("Carte RFID"));
-    model->setHeaderData(15, Qt::Horizontal, QObject::tr("Dernière entrée"));
-    model->setHeaderData(16, Qt::Horizontal, QObject::tr("Dernière sortie"));
 
     erreur = model->lastError().isValid() ? model->lastError().text() : QString();
     return model;
@@ -214,10 +210,7 @@ bool Agent::supprimer(QString id)
 bool Agent::chargerParBadge(QString badge)
 {
     QSqlQuery query;
-    // present = 1 si l'agent est entré et pas encore sorti
-    query.prepare("SELECT id_agent, nom, prenom, poste, disponibilite, "
-                  "CASE WHEN derniere_entree IS NOT NULL AND derniere_sortie IS NULL "
-                  "THEN 1 ELSE 0 END "
+    query.prepare("SELECT id_agent, nom, prenom, poste, disponibilite "
                   "FROM AGENT WHERE badge = :badge");
     query.bindValue(":badge", badge.trimmed().toUpper());
 
@@ -234,7 +227,6 @@ bool Agent::chargerParBadge(QString badge)
     prenom        = query.value(2).toString();
     poste         = query.value(3).toString();
     disponibilite = query.value(4).toString();
-    present       = query.value(5).toInt() == 1;
     erreur.clear();
     return true;
 }
@@ -274,31 +266,4 @@ bool Agent::enregistrerIntervention(QString id)
     const bool ok = query.exec();
     erreur = ok ? QString() : query.lastError().text();
     return ok;     // aucun incident disponible : 0 ligne insérée, ce n'est pas une erreur
-}
-
-// ============================================================================
-//  Pointage : on garde seulement le DERNIER passage de l'agent (table AGENT)
-// ============================================================================
-// Entrée : heure actuelle dans derniere_entree, et la sortie précédente est vidée
-// (derniere_sortie vide = l'agent est dans la caserne)
-bool Agent::enregistrerEntree(QString id)
-{
-    QSqlQuery query;
-    query.prepare("UPDATE AGENT SET derniere_entree = SYSDATE, derniere_sortie = NULL "
-                  "WHERE id_agent = :id");
-    query.bindValue(":id", id.toInt());
-    const bool ok = query.exec() && query.numRowsAffected() > 0;
-    erreur = ok ? QString() : query.lastError().text();
-    return ok;
-}
-
-// Sortie : heure actuelle dans derniere_sortie
-bool Agent::enregistrerSortie(QString id)
-{
-    QSqlQuery query;
-    query.prepare("UPDATE AGENT SET derniere_sortie = SYSDATE WHERE id_agent = :id");
-    query.bindValue(":id", id.toInt());
-    const bool ok = query.exec() && query.numRowsAffected() > 0;
-    erreur = ok ? QString() : query.lastError().text();
-    return ok;
 }
