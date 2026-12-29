@@ -1,4 +1,5 @@
 #include "firestation.h"
+#include "pointage.h"
 #include "formationswindow.h"
 #include "logoanime.h"
 #include "smart.h"
@@ -683,11 +684,8 @@ FireStation::FireStation(QWidget *parent) : QMainWindow(parent)
     auto *btnStats = new QPushButton("Statistiques");
     auto *btnForm = new QPushButton("Formations recommandées");
     auto *btnSms = new QPushButton("Journal SMS");
-    // Scénario Arduino : contrôle d'entrée, directement sur cette page
-    btnLecteur = new QPushButton("Lecteur de cartes : désactivé");
-    btnLecteur->setToolTip("Activer le lecteur RFID : chaque carte passée est vérifiée "
-                           "dans la base, puis la porte s'ouvre ou reste fermée");
-    for (QPushButton *b : {btnStats, btnForm, btnSms, btnPdf, btnLecteur}) {
+    auto *btnEntree = new QPushButton("Contrôle d'entrée (Arduino)");
+    for (QPushButton *b : {btnStats, btnForm, btnSms, btnPdf, btnEntree}) {
         b->setObjectName("secondaire");
         b->setCursor(Qt::PointingHandCursor);
         bar->addWidget(b, 0, Qt::AlignBottom);
@@ -732,9 +730,7 @@ FireStation::FireStation(QWidget *parent) : QMainWindow(parent)
     connect(btnStats, &QPushButton::clicked, this, &FireStation::afficherStats);
     connect(btnForm,  &QPushButton::clicked, this, &FireStation::afficherFormations);
     connect(btnSms,   &QPushButton::clicked, this, &FireStation::afficherJournalSms);
-    connect(btnLecteur, &QPushButton::clicked, this, &FireStation::basculerLecteur);
-    // Message de l'Arduino ("BADGE:<numéro>") -> pointage ou affectation de la carte
-    connect(m_arduinoEntree.getserial(), &QSerialPort::readyRead, this, &FireStation::lireCarte);
+    connect(btnEntree, &QPushButton::clicked, this, &FireStation::ouvrirControleEntree);
     connect(navPersonnel, &QPushButton::clicked, this, [this] { allerPage(0); });
     connect(cbTri, &QComboBox::currentTextChanged, this, [this] { rafraichir(); });
 
@@ -938,24 +934,6 @@ QWidget *FireStation::creerFormulaire()
     rCin->addLayout(cCin, 1); rCin->addLayout(cTel, 1);
     l->addLayout(rCin);
 
-    // Carte RFID affectée à l'agent (scénario Arduino : contrôle d'entrée)
-    auto *lB = new QLabel("Carte RFID (badge)");
-    lB->setProperty("champ", "true");
-    l->addWidget(lB);
-    auto *rBadge = new QHBoxLayout;
-    edBadge = new QLineEdit;
-    edBadge->setPlaceholderText("Ex. DB8B1207 — vide = pas de carte");
-    // Contrôle de saisie : chiffres hexadécimaux seulement
-    edBadge->setValidator(new QRegularExpressionValidator(QRegularExpression("[0-9A-Fa-f]{0,20}"), edBadge));
-    btnLireBadge = new QPushButton("Lire la carte");
-    btnLireBadge->setObjectName("secondaire");
-    btnLireBadge->setCursor(Qt::PointingHandCursor);
-    btnLireBadge->setToolTip("Passez la carte devant le lecteur pour remplir ce champ");
-    rBadge->addWidget(edBadge, 1);
-    rBadge->addWidget(btnLireBadge);
-    l->addLayout(rBadge);
-    sousErreur(l, edBadge);
-
     // Mot de passe : affiché seulement si le poste a accès à l'application (voir ACCES)
     auto *lblMdp = new QLabel("Mot de passe de connexion");
     lblMdp->setWordWrap(true);   // la liste des accès peut être longue
@@ -1038,17 +1016,6 @@ QWidget *FireStation::creerFormulaire()
     signaler(edPrenom, "Le prénom ne doit contenir que des lettres (50 caractères au plus).");
     signaler(edCin,    "Le CIN ne contient que des chiffres (8 au plus).");
     signaler(edTel,    "Le téléphone ne contient que des chiffres, « + » et des espaces.");
-    signaler(edBadge,  "Le numéro de carte ne contient que des chiffres et les lettres A à F.");
-    // « Lire la carte » : la prochaine carte passée devant le lecteur remplit le champ
-    connect(btnLireBadge, &QPushButton::clicked, this, [this] {
-        if (!m_arduinoEntree.getserial()->isOpen()) {
-            erreurChamp(edBadge, "Activez d'abord le lecteur de cartes (bouton en haut de la page).");
-            return;
-        }
-        effacerErreurChamp(edBadge);
-        m_attenteBadge = true;
-        btnLireBadge->setText("Passez la carte…");
-    });
     connect(edMdp, &QLineEdit::textEdited, this, [this] { effacerErreurChamp(edMdp); });
     connect(cbPoste, &QComboBox::currentTextChanged, this, [this] { effacerErreurChamp(cbPoste); });
     connect(bAddC, &QPushButton::clicked, this, [this] { ajouterCertLigne(); });
@@ -1070,12 +1037,19 @@ QWidget *FireStation::creerListe()
     auto *l = new QVBoxLayout(card);
     l->setContentsMargins(16, 14, 16, 14);
 
-    l->addWidget(etiquette("☰ Liste du personnel", "h3"));
-    // Dernier passage de carte devant le lecteur (pointage)
-    lblPassage = new QLabel;
-    lblPassage->setWordWrap(true);
-    lblPassage->hide();
-    l->addWidget(lblPassage);
+    auto *titreListe = new QHBoxLayout;
+    titreListe->addWidget(etiquette("☰ Liste du personnel", "h3"));
+    titreListe->addStretch();
+    auto *btnPointage = new QPushButton("Pointage");
+    btnPointage->setObjectName("secondaire");
+    titreListe->addWidget(btnPointage);
+    l->addLayout(titreListe);
+    connect(btnPointage, &QPushButton::clicked, this, [this] {
+        if (m_roleConnecte == "Chef de caserne" || m_roleConnecte == "Responsable RH")
+            pointage::afficher(this);
+        else
+            QMessageBox::information(this, "Pointage", "Accès réservé au Chef de caserne et au Responsable RH.");
+    });
 
     auto *rf = new QHBoxLayout;
     rf->addWidget(new QLabel("Rechercher par"));
@@ -1096,9 +1070,9 @@ QWidget *FireStation::creerListe()
 
     // id_agent (clé primaire) n'est pas affiché : l'utilisateur identifie l'agent par son CIN
     // Toutes les informations sont affichées, regroupées sur deux lignes par case
-    tblAgents = new QTableWidget(0, 7);
+    tblAgents = new QTableWidget(0, 6);
     tblAgents->setHorizontalHeaderLabels({"CIN", "AGENT", "POSTE · GRADE · SPÉCIALITÉ",
-                                          "CERTIFICATION", "DISPONIBILITÉ", "CARTE RFID", "ACTIONS"});
+                                          "CERTIFICATION", "DISPONIBILITÉ", "ACTIONS"});
     tblAgents->verticalHeader()->hide();
     tblAgents->setShowGrid(true);
     new CoinsArrondis(tblAgents, 10);
@@ -1110,7 +1084,7 @@ QWidget *FireStation::creerListe()
     tblAgents->setSelectionBehavior(QAbstractItemView::SelectRows);
     tblAgents->setWordWrap(true);
     tblAgents->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-    for (int c : {0, 4, 6})   // colonnes courtes : largeur du contenu
+    for (int c : {0, 4, 5})   // colonnes courtes : largeur du contenu
         tblAgents->horizontalHeader()->setSectionResizeMode(c, QHeaderView::ResizeToContents);
     l->addWidget(tblAgents, 1);
     lw->addWidget(card, 1);
@@ -1336,7 +1310,6 @@ void FireStation::chargerAgents()
         a.mdpHash = v(11);
         a.mois = model->data(model->index(r, 12)).toInt();
         a.cin = v(13);
-        a.badge  = v(14);
         m_agents.append(a);
     }
     delete model;
@@ -1359,10 +1332,8 @@ Agent FireStation::versAgent(const FicheAgent &f) const
     Certification c;                      // la certification la plus proche de l'échéance
     for (const Certification &x : f.certs)
         if (c.nom.isEmpty() || x.echeance < c.echeance) c = x;
-    Agent agent(f.id, f.nom, f.prenom, f.poste, f.grade, f.specialite, f.tel, f.cin, f.dispo,
-                c.nom, c.obtention, c.echeance, f.mdpHash);
-    agent.setBadge(f.badge);
-    return agent;
+    return Agent(f.id, f.nom, f.prenom, f.poste, f.grade, f.specialite, f.tel, f.cin, f.dispo,
+                 c.nom, c.obtention, c.echeance, f.mdpHash);
 }
 
 // ============================================================================
@@ -1625,15 +1596,6 @@ bool FireStation::lireFormulaire(FicheAgent &a, QString &erreur)
     a.tel        = edTel->text().trimmed();
     a.cin        = edCin->text().trimmed();
     a.dispo      = cbDispo->currentText();
-    a.badge      = edBadge->text().trimmed().toUpper();
-
-    // Contrôle de saisie : numéro de carte (UID) de 4, 7 ou 10 octets, unique
-    if (!a.badge.isEmpty()) {
-        if (!QRegularExpression("^([0-9A-F]{8}|[0-9A-F]{14}|[0-9A-F]{20})$").match(a.badge).hasMatch())
-            faute(edBadge, "Numéro de carte invalide : 8 caractères (ex. DB8B1207).");
-        else if (m_agentTmp.badgeExiste(a.badge, m_editingId))    // contrôle dans la classe Agent
-            faute(edBadge, "Cette carte est déjà affectée à un autre agent.");
-    }
 
     if (a.nom.isEmpty())    faute(edNom, "Le nom est obligatoire.");
     if (a.prenom.isEmpty()) faute(edPrenom, "Le prénom est obligatoire.");
@@ -1734,9 +1696,6 @@ void FireStation::reinitialiser()
     m_editingId.clear();
     lblFormTitle->setText("＋ Nouvel agent");
     edNom->clear(); edPrenom->clear(); edTel->clear(); edCin->clear(); edMdp->clear();
-    edBadge->clear();
-    m_attenteBadge = false;
-    btnLireBadge->setText("Lire la carte");
     cbPoste->setCurrentIndex(0);
     cbGrade->setCurrentIndex(0);
     cbSpec->setCurrentIndex(0);
@@ -1757,9 +1716,6 @@ void FireStation::chargerDansFormulaire(const QString &id)
     m_editingId = id;
     lblFormTitle->setText("✎ Modifier " + a.nom + " " + a.prenom);
     edNom->setText(a.nom); edPrenom->setText(a.prenom); edTel->setText(a.tel); edCin->setText(a.cin);
-    edBadge->setText(a.badge);
-    m_attenteBadge = false;
-    btnLireBadge->setText("Lire la carte");
     cbPoste->setCurrentText(a.poste);
     onPosteChanged();
     if (!a.grade.isEmpty())      cbGrade->setCurrentText(a.grade);
@@ -1866,8 +1822,7 @@ QPushButton#ficheBtn2:hover { background: #fff1f2; }
                                                    {"GRADE", a.grade.isEmpty() ? "—" : a.grade},
                                                    {"SPÉCIALITÉ", a.specialite.isEmpty() ? "—" : a.specialite},
                                                    {"INTERVENTIONS", QString::number(a.mois)},
-                                                   {"ACCÈS À L'APPLICATION", acces ? "Oui — " + ACCES.value(a.poste).join(", ") : "Non"},
-                                                   {"CARTE RFID", a.badge.isEmpty() ? "Aucune" : a.badge}};
+                                                   {"ACCÈS À L'APPLICATION", acces ? "Oui — " + ACCES.value(a.poste).join(", ") : "Non"}};
     for (int k = 0; k < infos.size(); ++k) {
         auto *bloc = new QVBoxLayout;
         bloc->setSpacing(3);
@@ -2101,12 +2056,6 @@ void FireStation::rafraichir()
         disp->setFont(fd);
         tblAgents->setItem(r, 4, disp);
 
-        // Carte RFID affectée à l'agent (contrôle d'entrée)
-        if (a->badge.isEmpty())
-            deuxLignes(5, "—", "pas de carte");
-        else
-            deuxLignes(5, a->badge, "carte affectée", "#1e7a3c");
-
         auto *w = new QWidget;
         auto *hl = new QHBoxLayout(w);
         hl->setContentsMargins(2, 2, 2, 2);
@@ -2132,7 +2081,7 @@ void FireStation::rafraichir()
             connect(mk("supprimer", "Supprimer cet agent", true), &QToolButton::clicked, this,
                     [this, id] { supprimer(id); });
         }
-        tblAgents->setCellWidget(r, 6, w);
+        tblAgents->setCellWidget(r, 5, w);
     }
     majUtilisateurConnecte();
     mettreAJourAlertes();
@@ -2331,9 +2280,9 @@ void FireStation::afficherJournalSms()
 //  Arduino -> Qt : "BADGE:<numéro>"  (l'agent passe sa carte RFID à l'entrée)
 //  Qt      -> Arduino : "OUVRIR" ou "REFUS"  (la porte d'entrée s'ouvre ou non)
 //
-//  Ma partie : identifier l'agent grâce à sa carte (AGENT.badge), refuser une carte
-//  inconnue ou un agent en congé, et enregistrer sa prise de service
-//  (« En repos » -> « Disponible »). L'heure d'entrée / de sortie est la partie de Maram.
+//  Ma partie : identifier l'agent dans la table AGENT, refuser une carte inconnue
+//  ou un agent en congé, et enregistrer sa prise de service
+//  (« En repos » -> « Disponible »).
 // ============================================================================
 bool FireStation::traiterBadge(const QString &badge, QString &message)
 {
@@ -2348,85 +2297,121 @@ bool FireStation::traiterBadge(const QString &badge, QString &message)
                                + " (" + agent.getPoste() + ")";
     const QString heure = QTime::currentTime().toString("HH:mm:ss");
 
-    // Contrôle d'accès : un agent en congé ne peut pas entrer
+    // 1) L'agent est déjà dans la caserne : ce passage est sa SORTIE
+    const QString idPointage = agent.pointageOuvert(agent.getId());
+    if (!idPointage.isEmpty()) {
+        if (!agent.enregistrerSortie(idPointage)) {
+            message = "Erreur de la base : " + agent.derniereErreur();
+            return false;
+        }
+        message = nomComplet + " : sortie enregistrée à " + heure + ".";
+        return true;
+    }
+
+    // 2) Sinon c'est une ENTRÉE : contrôles avant d'ouvrir la porte
     if (agent.getDisponibilite() == "En congé") {
-        message = nomComplet + " est en congé : accès refusé.";
+        message = nomComplet + " est en congé : entrée refusée.";
         return false;
     }
-    // Prise de service : un agent « En repos » qui arrive devient « Disponible »
     QString detail;
-    if (agent.getDisponibilite() == "En repos") {
+    if (agent.getDisponibilite() == "En repos") {     // prise de service
         if (!agent.changerDisponibilite(agent.getId(), "Disponible")) {
             message = "Erreur de la base : " + agent.derniereErreur();
             return false;
         }
         detail = ", prise de service (« En repos » → « Disponible »)";
+        chargerDonnees();      // le tableau des agents affiche la nouvelle disponibilité
+        rafraichir();
     }
-    message = nomComplet + " : accès autorisé à " + heure + detail + ".";
+    if (!agent.enregistrerEntree(agent.getId())) {
+        message = "Erreur de la base : " + agent.derniereErreur();
+        return false;
+    }
+    message = nomComplet + " : entrée enregistrée à " + heure + detail + ".";
     return true;
 }
 
-// Bouton « Lecteur de cartes » : ouvre ou ferme la liaison série avec l'Arduino
-// (premier port trouvé, ex. COM3). Le contrôle d'entrée se fait ensuite sur cette page.
-void FireStation::basculerLecteur()
+void FireStation::ouvrirControleEntree()
 {
-    if (m_arduinoEntree.getserial()->isOpen()) {
-        m_arduinoEntree.close_arduino();
-        m_attenteBadge = false;
-        btnLireBadge->setText("Lire la carte");
-        btnLecteur->setText("Lecteur de cartes : désactivé");
-        statusBar()->showMessage("Lecteur de cartes désactivé.", 5000);
-        return;
-    }
-    const QStringList ports = Arduino::ports_disponibles();
-    if (ports.isEmpty()) {
-        QMessageBox::warning(this, "Lecteur de cartes",
-                             "Aucune carte Arduino détectée : branchez-la avec le câble USB.");
-        return;
-    }
-    if (!m_arduinoEntree.connect_arduino(ports.first())) {
-        QMessageBox::warning(this, "Lecteur de cartes",
-                             "Connexion impossible sur " + ports.first() + " :\n"
-                                 + m_arduinoEntree.getserial()->errorString()
-                                 + "\n\nFermez le moniteur série de l'Arduino IDE puis réessayez.");
-        return;
-    }
-    btnLecteur->setText("Lecteur de cartes : actif (" + ports.first() + ")");
-    statusBar()->showMessage("✔  Lecteur de cartes actif : passez une carte.", 5000);
-}
+    QDialog dlg(this);
+    dlg.setWindowTitle("Contrôle d'entrée du personnel — carte RFID (Arduino)");
+    dlg.resize(860, 620);
+    auto *l = new QVBoxLayout(&dlg);
+    l->addWidget(etiquette("L'agent passe sa carte : l'application le cherche dans AGENT, enregistre "
+                           "son heure d'entrée puis de sortie dans POINTAGE, refuse une carte inconnue "
+                           "ou un agent en congé, et ordonne à l'Arduino d'ouvrir la porte.", "sous"));
 
-// Message reçu de l'Arduino : "BADGE:<numéro>" quand une carte passe devant le lecteur
-void FireStation::lireCarte()
-{
-    for (const QByteArray &msg : m_arduinoEntree.read_from_arduino()) {
-        if (!msg.startsWith("BADGE:")) continue;          // ex. "LECTEUR:OK" au démarrage
-        const QString badge = QString::fromLatin1(msg.mid(6)).trimmed().toUpper();
+    // 1) Connexion automatique à la carte Arduino (premier port trouvé)
+    auto *ligneCnx = new QHBoxLayout;
+    auto *lblEtat = new QLabel;
+    auto *btnCnx = new QPushButton("Réessayer");
+    ligneCnx->addWidget(lblEtat, 1);
+    ligneCnx->addWidget(btnCnx);
+    l->addLayout(ligneCnx);
 
-        // a) « Lire la carte » dans le formulaire : on affecte la carte à l'agent
-        if (m_attenteBadge) {
-            m_attenteBadge = false;
-            btnLireBadge->setText("Lire la carte");
-            edBadge->setText(badge);
-            effacerErreurChamp(edBadge);
-            statusBar()->showMessage("Carte " + badge + " lue : cliquez sur Modifier (ou Ajouter) "
-                                                        "pour l'enregistrer.", 8000);
-            continue;
+    auto connecter = [this, lblEtat, btnCnx] {
+        if (!m_arduinoEntree.getserial()->isOpen()) {
+            const QStringList ports = Arduino::ports_disponibles();
+            if (!ports.isEmpty())
+                m_arduinoEntree.connect_arduino(ports.first());
         }
+        const bool ok = m_arduinoEntree.getserial()->isOpen();
+        lblEtat->setText(ok ? "✔ Lecteur prêt (" + m_arduinoEntree.getserial()->portName() + ")"
+                            : "✖ Lecteur non détecté : branchez la carte Arduino puis cliquez sur Réessayer.");
+        lblEtat->setStyleSheet(ok ? "color:#2e7d32; font-weight:bold;" : "color:#c62828; font-weight:bold;");
+        btnCnx->setVisible(!ok);
+    };
+    connecter();
+    connect(btnCnx, &QPushButton::clicked, &dlg, connecter);
 
-        // b) Contrôle d'entrée : base de données (AGENT), puis réponse à l'Arduino (porte)
+    // 2) Dernier passage + historique des entrées et sorties, LU DANS LA BASE (table POINTAGE)
+    auto *lblDernier = new QLabel("Passez une carte : 1er passage = entrée, 2e passage = sortie.");
+    lblDernier->setWordWrap(true);
+    l->addWidget(lblDernier);
+    l->addWidget(etiquette("Historique des passages (table POINTAGE)", "h3"));
+    auto *tablePointages = new QTableView;
+    tablePointages->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    tablePointages->setSelectionBehavior(QAbstractItemView::SelectRows);
+    tablePointages->setAlternatingRowColors(true);
+    tablePointages->verticalHeader()->setVisible(false);
+    tablePointages->horizontalHeader()->setStretchLastSection(true);
+    l->addWidget(tablePointages, 1);
+
+    auto rechargerPointages = [tablePointages] {
+        QAbstractItemModel *ancien = tablePointages->model();
+        QSqlQueryModel *model = Agent::afficherPointages();
+        model->setParent(tablePointages);
+        tablePointages->setModel(model);
+        tablePointages->resizeColumnsToContents();
+        delete ancien;
+    };
+    rechargerPointages();
+
+    // Traitement d'une carte : base de données puis réponse à l'Arduino
+    auto traiter = [this, lblDernier, rechargerPointages](const QString &badge) {
         QString message;
         const bool ok = traiterBadge(badge, message);
-        m_arduinoEntree.write_to_arduino(ok ? "OUVRIR" : "REFUS");
-        lblPassage->setText((ok ? "✔ " : "✖ ") + message);
-        lblPassage->setStyleSheet(ok ? "color:#1e7a3c; font-weight:bold;"
-                                     : "color:#b3211c; font-weight:bold;");
-        lblPassage->show();
+        if (m_arduinoEntree.getserial()->isOpen())
+            m_arduinoEntree.write_to_arduino(ok ? "OUVRIR" : "REFUS");
+        lblDernier->setText((ok ? "✔ " : "✖ ") + message);
+        lblDernier->setStyleSheet(ok ? "color:#2e7d32; font-weight:bold;" : "color:#c62828; font-weight:bold;");
+        rechargerPointages();
+    };
 
-        chargerAgents();          // relire AGENT (la disponibilité peut avoir changé)
-        rafraichir();
-        for (const FicheAgent &a : m_agents)
-            if (a.badge == badge) { surlignerLigne(tblAgents, a.cin); break; }
-    }
+    // Réception d'un message de l'Arduino : "BADGE:<numéro>"
+    connect(m_arduinoEntree.getserial(), &QSerialPort::readyRead, &dlg, [this, traiter] {
+        for (const QByteArray &msg : m_arduinoEntree.read_from_arduino())
+            if (msg.startsWith("BADGE:"))
+                traiter(QString::fromLatin1(msg.mid(6)).trimmed().toUpper());
+    });
+
+    auto *bb = new QDialogButtonBox(QDialogButtonBox::Close);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    l->addWidget(bb);
+    dlg.exec();
+    // Libérer le port série à la fermeture : la même carte Arduino peut
+    // ensuite être utilisée par un autre module (ex. Incidents).
+    m_arduinoEntree.close_arduino();
 }
 // ============================================================================
 //  Innovation 2 : recommandation de certifications
