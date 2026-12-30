@@ -252,8 +252,7 @@ bool VehiculeRepository::supprimer(const QString &id, QString &erreur) {
 
 bool VehiculeRepository::localiser(const QString &id, double latitude, double longitude, QString &erreur) {
     erreur.clear();
-    if (id.trimmed().isEmpty() || !std::isfinite(latitude) || !std::isfinite(longitude)
-        || latitude < 30.0 || latitude > 37.6 || longitude < 7.4 || longitude > 11.7) {
+    if (id.trimmed().isEmpty() || !VehiculesDetail::coordonneesValides(latitude, longitude)) {
         erreur = "Sélectionnez un véhicule et une position dans la zone de la Tunisie.";
         return false;
     }
@@ -262,13 +261,57 @@ bool VehiculeRepository::localiser(const QString &id, double latitude, double lo
     if (!base.transaction()) { erreur = messageErreur(base.lastError()); return false; }
     QSqlQuery requete(base);
     if (!verrouiller(requete, id, erreur)) return terminerTransaction(base, requete, false, erreur);
-    const QString position = QString::number(latitude, 'f', 6) + ", " + QString::number(longitude, 'f', 6);
+    const QString position = VehiculesDetail::texteCoordonnees(latitude, longitude);
     bool succes = executer(requete, "UPDATE VEHICULE SET localisation=? WHERE id_vehicule=?", {position, id}, erreur);
     if (succes && requete.numRowsAffected() == 0) {
         erreur = "Ce véhicule n'existe plus. Actualisez la liste.";
         succes = false;
     }
     return terminerTransaction(base, requete, succes, erreur);
+}
+
+namespace {
+const QString conditionEntretien =
+    " AND (date_prochaine_entretien IS NULL OR date_prochaine_entretien >= TRUNC(SYSDATE))";
+const QString conditionsDepart =
+    " AND etat='Disponible' AND disponibilite='Disponible'"
+    " AND carburant > 0 AND carburant >= seuil_carburant" + conditionEntretien;
+const QString conditionsRetour =
+    " AND etat='En mission' AND disponibilite='Disponible'" + conditionEntretien;
+
+bool verifierMatriculeMission(const QString &matricule, QString &erreur) {
+    if (matricule.size() <= 20 && VehiculesDetail::matriculeValide(matricule))
+        return true;
+    erreur = "Saisissez des chiffres avant et après TU.";
+    return false;
+}
+
+bool changerEtatMission(const QString &sql, const QVariantList &valeurs, QString &erreur,
+                       const QString &erreurAucuneLigne) {
+    erreur.clear();
+    QSqlDatabase base = connexion(erreur);
+    if (!erreur.isEmpty()) return false;
+    if (!base.transaction()) { erreur = messageErreur(base.lastError()); return false; }
+    QSqlQuery requete(base);
+    bool succes = executer(requete, sql, valeurs, erreur);
+    if (succes && requete.numRowsAffected() != 1) {
+        erreur = erreurAucuneLigne;
+        succes = false;
+    }
+    return terminerTransaction(base, requete, succes, erreur);
+}
+}
+
+bool VehiculeRepository::confirmerDepartParMatricule(const QString &matricule, QString &erreur) {
+    if (!verifierMatriculeMission(matricule, erreur)) return false;
+    return changerEtatMission("UPDATE VEHICULE SET etat='En mission' WHERE matricule=?" + conditionsDepart,
+        {matricule}, erreur, "Matricule introuvable ou véhicule non admissible au départ.");
+}
+
+bool VehiculeRepository::terminerMissionParMatricule(const QString &matricule, QString &erreur) {
+    if (!verifierMatriculeMission(matricule, erreur)) return false;
+    return changerEtatMission("UPDATE VEHICULE SET etat='Disponible' WHERE matricule=?" + conditionsRetour,
+        {matricule}, erreur, "Matricule introuvable ou véhicule non admissible au retour de mission.");
 }
 
 bool VehiculeRepository::planifier(const QVector<QPair<QString, QDate>> &dates, QString &erreur) {

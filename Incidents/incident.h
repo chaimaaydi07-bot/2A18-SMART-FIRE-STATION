@@ -29,6 +29,8 @@ private:
 
 public:
     Incident();
+    static QString motifAdresse();
+    static bool adresseValide(const QString &adresse);
 
     QString getId() const;
     void setId(const QString & valeur);

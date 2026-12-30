@@ -1,5 +1,6 @@
 #ifndef CARTEVEHICULES_H
 #define CARTEVEHICULES_H
+#include "vehicules_utils.h"
 #include <QWidget>
 #include <QPainter>
 #include <QMouseEvent>
@@ -28,8 +29,7 @@ public:
         bool a = false, b = false;
         latitude = parts.value(0).toDouble(&a);
         longitude = parts.value(1).toDouble(&b);
-        return parts.size() == 2 && a && b && std::isfinite(latitude) && std::isfinite(longitude)
-            && latitude >= 30.0 && latitude <= 37.6 && longitude >= 7.4 && longitude <= 11.7;
+        return parts.size() == 2 && a && b && VehiculesDetail::coordonneesValides(latitude, longitude);
     }
     void definirVehicules(const QVector<PositionVehicule> &positions) {
         vehicules = positions;
@@ -63,6 +63,7 @@ public:
         update();
     }
     std::function<void(double, double)> positionChoisie;
+    void definirInstruction(const QString &texte) { instruction = texte; update(); }
     explicit CarteVehicules(QWidget *parent = nullptr) : QWidget(parent), reseau(this) {
         setMinimumHeight(440);
         setMouseTracking(true);
@@ -111,7 +112,7 @@ protected:
             const QColor couleur = v.id == property("selectedId").toString() ? QColor("#1565c0") : QColor("#b51c2a");
             p.setPen(QPen(Qt::white,2)); p.setBrush(couleur);
             p.drawEllipse(point,7,7);
-            const QString texte = "ID " + v.id + " · " + v.matricule;
+            const QString texte = v.matricule;
             QRectF label(point + QPointF(12,-12), QSizeF(p.fontMetrics().horizontalAdvance(texte)+14,24));
             label.moveLeft(qBound(2.0,label.left(),qMax(2.0,width()-label.width()-2)));
             // Stagger labels for vehicles sharing the same location.
@@ -137,7 +138,7 @@ protected:
         p.setPen(QColor("#302934"));
         p.drawText(QRect(15,8,width()-30,28), Qt::AlignVCenter,
                    erreurReseau ? "Fond de carte indisponible : vérifiez Internet, puis Réessayer." :
-                   "Cliquez pour placer le véhicule · Glissez pour déplacer · Molette pour zoomer");
+                   instruction);
     }
     void mousePressEvent(QMouseEvent *e) override {
         if (e->button()!=Qt::LeftButton) return;
@@ -149,7 +150,7 @@ protected:
             const QPointF origine = centre-QPointF(width()/2.0,height()/2.0);
             for (const auto &v : vehicules)
                 if ((projeter(v.latitude,v.longitude)-origine-e->position()).manhattanLength()<16)
-                    details << "ID " + v.id + " · " + v.matricule;
+                    details << v.matricule;
             if (!details.isEmpty()) QToolTip::showText(e->globalPosition().toPoint(),details.join('\n'),this);
             else QToolTip::hideText();
             return;
@@ -159,13 +160,13 @@ protected:
         dernier=e->position();
     }
     void mouseReleaseEvent(QMouseEvent *e) override {
-        if (e->button()!=Qt::LeftButton || deplacement) return;
+        if (e->button()!=Qt::LeftButton || deplacement || (e->position()-depart).manhattanLength()>5) return;
         QPointF monde = centre + e->position()-QPointF(width()/2.0,height()/2.0);
         double taille = 256.0 * (1 << zoom);
         double longitude = monde.x()/taille*360.0-180.0;
         double latitude = std::atan(std::sinh(3.141592653589793*(1-2*monde.y()/taille)))*180.0/3.141592653589793;
         // Bounding region of Tunisia; this does not assert an administrative border.
-        if (latitude<30.0 || latitude>37.6 || longitude<7.4 || longitude>11.7) {
+        if (!VehiculesDetail::coordonneesValides(latitude, longitude)) {
             setToolTip("Choisissez un point dans la zone de la Tunisie."); return;
         }
         lat=latitude; lon=longitude; marqueur=true; update();
@@ -199,6 +200,7 @@ private:
         });
     }
     QNetworkAccessManager reseau;
+    QString instruction = "Cliquez pour placer le véhicule · Glissez pour déplacer · Molette pour zoomer";
     QVector<PositionVehicule> vehicules;
     QCache<QString,QPixmap> tuiles{256};
     QSet<QString> enCours, echecs;

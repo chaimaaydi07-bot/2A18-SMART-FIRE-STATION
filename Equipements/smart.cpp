@@ -15,6 +15,7 @@
 #include <QPrinter>
 #include <QTextDocument>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QMessageBox>
 #include <QLineEdit>
 #include <QPushButton>
@@ -30,6 +31,7 @@
 #include <QStyledItemDelegate>
 #include <QPainter>
 #include <QApplication>
+#include <QScreen>
 #include <QStyle>
 #include <QFontMetrics>
 #include <QDateTime>
@@ -948,13 +950,70 @@ static void apparition(QWidget *w, int delai)
 //  Un seul canal de notification : l'email envoyé au responsable.
 // =====================================================================
 struct ConfigEmail {
-    QString serveur = "smtp.gmail.com";
-    int     port = 465;               // 465 = SSL direct, autre (587, 2525) = STARTTLS
+    QString serveur;
+    int     port = 587;               // STARTTLS par défaut; le domaine reconnu choisit l'hôte.
     QString expediteur;
     QString mdp;                      // mot de passe d'application
     QString destinataire;
     bool    automatique = true;
 };
+
+struct ProfilSmtp {
+    QString fournisseur;
+    QString serveur;
+    int port = 587;
+    QString securite;
+    QStringList etapes;
+    QString urlAide;
+};
+
+static QString domaineEmail(const QString &adresse)
+{
+    const QString propre = adresse.trimmed();
+    const qsizetype arobase = propre.lastIndexOf('@');
+    static const QRegularExpression re("^[\\w.+-]+@[\\w-]+(\\.[\\w-]+)+$");
+    if (arobase <= 0 || arobase == propre.size() - 1 || propre.indexOf('@') != arobase
+        || !re.match(propre).hasMatch())
+        return {};
+    return propre.mid(arobase + 1).toLower();
+}
+
+static bool adresseEmailValide(const QString &adresse)
+{
+    static const QRegularExpression re("^[\\w.+-]+@[\\w-]+(\\.[\\w-]+)+$");
+    return re.match(adresse.trimmed()).hasMatch();
+}
+
+static bool detecterProfilSmtp(const QString &adresse, ProfilSmtp &profil)
+{
+    const QString domaine = domaineEmail(adresse);
+    if (domaine == "gmail.com" || domaine == "googlemail.com") {
+        profil = {"Gmail", "smtp.gmail.com", 587, "STARTTLS",
+                  {"Activez la validation en deux étapes sur votre compte Google.",
+                   "Créez un mot de passe d'application pour Smart Fire Station.",
+                   "Collez le code généré ici, jamais votre mot de passe Google."},
+                  "https://myaccount.google.com/apppasswords"};
+        return true;
+    }
+    if (domaine == "outlook.com" || domaine == "hotmail.com" ||
+        domaine == "live.com" || domaine == "msn.com") {
+        profil = {"Outlook", "smtp.office365.com", 587, "STARTTLS",
+                  {"Vérifiez que l'envoi SMTP est autorisé dans la sécurité du compte.",
+                   "Créez un mot de passe d'application si Microsoft propose cette option.",
+                   "Outlook.com peut exiger OAuth2, non pris en charge par cette version."},
+                  "https://support.microsoft.com/fr-fr/outlook/pop-imap-and-smtp-settings-for-outlook-com"};
+        return true;
+    }
+    if (domaine == "yahoo.com" || domaine == "yahoo.fr" || domaine == "ymail.com") {
+        profil = {"Yahoo", "smtp.mail.yahoo.com", 465, "SSL/TLS",
+                  {"Ouvrez Sécurité du compte Yahoo.",
+                   "Générez un mot de passe d'application pour Smart Fire Station.",
+                   "Collez le code généré ici, pas votre mot de passe Yahoo."},
+                  "https://help.yahoo.com/kb/imap-settings-sln4075.html"};
+        return true;
+    }
+    return false;
+}
 
 static ConfigEmail chargerConfigEmail()
 {
@@ -966,6 +1025,12 @@ static ConfigEmail chargerConfigEmail()
     c.mdp          = st.value("email/mdp").toString();
     c.destinataire = st.value("email/destinataire").toString();
     c.automatique  = st.value("email/automatique", true).toBool();
+    ProfilSmtp profil;
+    if (detecterProfilSmtp(c.expediteur, profil)) {
+        // Répare aussi les anciens réglages incohérents utilisés par les alertes de fond.
+        c.serveur = profil.serveur;
+        c.port = profil.port;
+    }
     return c;
 }
 
@@ -983,7 +1048,8 @@ static void sauverConfigEmail(const ConfigEmail &c)
 static bool configEmailComplete(const ConfigEmail &c)
 {
     return !c.serveur.trimmed().isEmpty() && c.port > 0
-           && c.expediteur.contains('@') && !c.mdp.isEmpty() && c.destinataire.contains('@');
+           && adresseEmailValide(c.expediteur) && !c.mdp.isEmpty()
+           && adresseEmailValide(c.destinataire);
 }
 
 static QString corpsEmail(const QStringList &lignes)
@@ -1138,7 +1204,12 @@ static bool envoyerSmtp(const ConfigEmail &c, const QString &sujet, const QStrin
     if (!cmd("AUTH LOGIN", 334)) return false;
     if (!cmd(QString::fromLatin1(c.expediteur.trimmed().toUtf8().toBase64()), 334)) return false;
     if (!cmd(QString::fromLatin1(mdp.toUtf8().toBase64()), 235)) {
-        erreur = "Authentification refusée : vérifiez l'email et le mot de passe d'application";
+        const QString domaine = domaineEmail(c.expediteur);
+        if (domaine == "outlook.com" || domaine == "hotmail.com" ||
+            domaine == "live.com" || domaine == "msn.com")
+            erreur = "Microsoft a refusé AUTH LOGIN. Outlook.com demande OAuth2, non pris en charge par cette version.";
+        else
+            erreur = "Authentification refusée : vérifiez l'email et le mot de passe d'application";
         return false;
     }
 
@@ -2452,26 +2523,84 @@ smart::smart(QWidget *parent)
             QDir::homePath() + "/Documents/equipements.pdf", "PDF (*.pdf)");
         if (file.isEmpty()) return;
 
-        QString html = "<h2 style='color:#c40000'>Inventaire des équipements</h2>"
-                       "<table border='1' cellspacing='0' cellpadding='4'><tr>";
-        for (int c = 0; c < 10; c++)
-            html += "<th>" + table->horizontalHeaderItem(c)->text() + "</th>";
-        html += "</tr>";
-        for (int r = 0; r < table->rowCount(); r++) {
+        if (!file.endsWith(".pdf", Qt::CaseInsensitive)) file += ".pdf";
+        // Deux tableaux lisibles sur une page A4 paysage.
+        auto valeur = [=](int r, int c) -> QString {
+            const QTableWidgetItem *item = table->item(r, c);
+            return item ? item->text().toHtmlEscaped() : QString();
+        };
+        int disponibles = 0, horsService = 0, stockBas = 0;
+        for (int r = 0; r < table->rowCount(); ++r) {
+            const QString etat = valeur(r, 5);
+            if (etat == "Disponible") ++disponibles;
+            if (etat == "Hors service") ++horsService;
+            if (valeur(r, 3).toInt() < valeur(r, 4).toInt()) ++stockBas;
+        }
+        QString html = "<!DOCTYPE html><html><head><meta charset='utf-8'><style>"
+                       "body{font-family:Arial,sans-serif;color:#263342;font-size:10pt;}"
+                       "h1{font-size:22pt;color:#5b1722;margin:8px 0;}"
+                       "h2{font-size:15pt;color:#5b1722;margin:16px 0 6px;}"
+                       "p{margin:4px 0 10px;color:#596575;}"
+                       "table{width:100%;border-collapse:collapse;}"
+                       "th{background:#5b1722;color:#ffffff;font-weight:bold;text-align:left;}"
+                       "th,td{border:1px solid #dce1e7;padding:7px;vertical-align:middle;}"
+                       "</style></head><body>"
+                       "<table><tr><td bgcolor='#5b1722'><span style='color:#ffffff;font-size:13pt;'>"
+                       "<b>USPC &nbsp; | &nbsp; SMART FIRE STATION</b></span></td></tr></table>"
+                       "<h1>Inventaire des équipements</h1><p>Rapport généré le "
+                       + QDateTime::currentDateTime().toString("dd/MM/yyyy à HH:mm") + "</p>";
+        html += QString("<table><tr><td bgcolor='#f4edf0'><b>Total</b><br>%1</td>"
+                        "<td bgcolor='#e0f1e7'><b>Disponibles</b><br>%2</td>"
+                        "<td bgcolor='#fbe1e4'><b>Hors service</b><br>%3</td>"
+                        "<td bgcolor='#fff0d8'><b>Stock insuffisant</b><br>%4</td></tr></table>")
+                        .arg(table->rowCount()).arg(disponibles).arg(horsService).arg(stockBas);
+        html += "<h2>01 &nbsp; État du parc</h2><table><tr>"
+                "<th>ID</th><th>Nom</th><th>Type</th><th>Qté</th><th>Seuil</th>"
+                "<th>État</th><th>Santé</th></tr>";
+        for (int r = 0; r < table->rowCount(); ++r) {
+            const QString fond = r % 2 ? "#f3f5f8" : "#ffffff";
+            const QString etat = valeur(r, 5);
+            const QString couleur = etat == "Hors service" ? "#fbe1e4"
+                                   : etat == "En maintenance" ? "#fff0d8" : "#e0f1e7";
             html += "<tr>";
-            for (int c = 0; c < 10; c++)
-                html += "<td>" + (table->item(r, c) ? table->item(r, c)->text() : "") + "</td>";
+            for (int c : QVector<int>{0, 1, 2, 3, 4, 5, 14}) {
+                QString contenu = valeur(r, c);
+                if (c == 14 && !contenu.isEmpty()) contenu += " %";
+                html += "<td bgcolor='" + (c == 5 ? couleur : fond) + "'>" + contenu + "</td>";
+            }
             html += "</tr>";
         }
-        html += "</table>";
+        html += "</table><h2>02 &nbsp; Maintenance et détails</h2><table><tr>"
+                "<th>ID</th><th>Localisation</th><th>Achat</th><th>Dern. maint.</th>"
+                "<th>Proch. maint.</th><th>Marque</th><th>Modèle</th><th>Remarques</th></tr>";
+        for (int r = 0; r < table->rowCount(); ++r) {
+            const QString fond = r % 2 ? "#f3f5f8" : "#ffffff";
+            html += "<tr>";
+            for (int c : QVector<int>{0, 6, 7, 8, 9, 11, 12, 13})
+                html += "<td bgcolor='" + fond + "'>" + valeur(r, c) + "</td>";
+            html += "</tr>";
+        }
+        html += "</table><p>USPC | Smart Fire Station — Inventaire du matériel</p></body></html>";
 
         QTextDocument doc;
         doc.setHtml(html);
-        QPrinter printer(QPrinter::PrinterResolution);
+        QPrinter printer(QPrinter::HighResolution);
         printer.setOutputFormat(QPrinter::PdfFormat);
         printer.setOutputFileName(file);
+        printer.setPageSize(QPageSize(QPageSize::A4));
+        printer.setPageOrientation(QPageLayout::Landscape);
+        printer.setPageMargins(QMarginsF(10, 10, 10, 10), QPageLayout::Millimeter);
+        doc.setPageSize(printer.pageRect(QPrinter::Point).size());
         doc.print(&printer);
-        QMessageBox::information(this, "PDF", "Export réussi !");
+
+        const QFileInfo resultat(file);
+        if (printer.printerState() == QPrinter::Error || !resultat.exists() || resultat.size() == 0) {
+            QMessageBox::warning(this, "Erreur PDF",
+                                 "Le PDF n'a pas pu être créé. Vérifiez le dossier choisi et ses droits d'écriture.\n\n"
+                                 + resultat.absoluteFilePath());
+            return;
+        }
+        QMessageBox::information(this, "PDF", "Inventaire exporté avec succès :\n" + resultat.absoluteFilePath());
         journaliser("Export", "Liste des équipements",
                     QString("Export PDF de l'inventaire (%1 équipements)").arg(table->rowCount()));
     });
@@ -4725,22 +4854,44 @@ private:
 void smart::afficherParametresEmail()
 {
     ConfigEmail c = chargerConfigEmail();
+    ProfilSmtp profilInitial;
+    const bool profilInitialDetecte = detecterProfilSmtp(c.expediteur, profilInitial);
+    // Corrige aussi les anciennes préférences incohérentes au chargement
+    // (ex. Gmail associé à un serveur Microsoft).
+    if (profilInitialDetecte) {
+        c.serveur = profilInitial.serveur;
+        c.port = profilInitial.port;
+    }
+    QString serveurAutomatique = c.serveur;
+    int portAutomatique = c.port;
 
     QDialog *dlg = new QDialog(this);
     dlg->setAttribute(Qt::WA_DeleteOnClose);
     dlg->setWindowTitle("Paramètres email d'alerte");
-    dlg->resize(940, 680);
+    // Garde le pied de page visible même sur un écran peu haut.
+    const QRect zoneEcran = dlg->screen()->availableGeometry();
+    const int largeurDialogue = qMin(1020, qMax(760, zoneEcran.width() - 40));
+    const int hauteurDialogue = qMin(620, qMax(480, zoneEcran.height() - 48));
+    dlg->resize(largeurDialogue, hauteurDialogue);
+    dlg->setMinimumSize(qMin(900, largeurDialogue), qMin(560, hauteurDialogue));
     dlg->setStyleSheet(
-        "QDialog{background:#f4f4f6;}"
+        "QDialog{background:#f4f6f9;}"
         "QLabel{border:none;background:transparent;}"
-        "QLabel#fieldLabel{color:#302934;font-weight:700;font-size:12px;}"
-        "QLineEdit,QSpinBox{border:2px solid #dfe2e7;border-radius:10px;padding:7px 10px;"
-        "background:#fbfbfc;color:#302934;min-height:20px;}"
-        "QLineEdit:focus,QSpinBox:focus{border:2px solid #bd1e2c;background:white;}"
-        "QSpinBox::up-button,QSpinBox::down-button{border:none;width:18px;}"
-        "QCheckBox{color:#444;font-size:12px;spacing:8px;}"
-        "QCheckBox::indicator{width:18px;height:18px;border-radius:5px;border:2px solid #c9c9d1;background:white;}"
-        "QCheckBox::indicator:checked{background:#c40000;border:2px solid #c40000;}");
+        "QLabel#fieldLabel{color:#283244;font-weight:650;font-size:12px;}"
+        "QLineEdit{border:1px solid #d8dee8;border-radius:9px;padding:8px 12px;"
+        "background:#fbfcfe;color:#202938;min-height:20px;selection-background-color:#c40000;}"
+        "QLineEdit:focus{border:1px solid #8292a8;background:white;padding:8px 12px;}"
+        "QLineEdit[validationState=\"valid\"]{border:1px solid #86c99a;}"
+        "QLineEdit[validationState=\"valid\"]:focus{border:1px solid #54a96f;background:#ffffff;}"
+        "QLineEdit[validationState=\"error\"]{border:1px solid #d94b4b;}"
+        "QLineEdit[validationState=\"error\"]:focus{border:1px solid #d94b4b;padding:8px 12px;}"
+        "QLineEdit:disabled{background:#eff1f4;color:#9298a3;}"
+        "QCheckBox{color:#4b5565;font-size:12px;spacing:9px;padding:2px 0;min-height:22px;}"
+        "QCheckBox::indicator{width:17px;height:17px;margin:0;border-radius:5px;border:1px solid #b8c1cf;background:white;}"
+        "QCheckBox::indicator:hover{border:1px solid #c40000;}"
+        "QCheckBox::indicator:checked{background:#c40000;border:1px solid #c40000;}"
+        "QPushButton{font-size:12px;}"
+        "QPushButton:disabled{color:#9ba3af;background:#e7eaf0;border-color:#e7eaf0;}");
 
     QVBoxLayout *root = new QVBoxLayout(dlg);
     root->setContentsMargins(0, 0, 0, 0);
@@ -4768,7 +4919,7 @@ void smart::afficherParametresEmail()
     bt->addWidget(sous);
     bh->addWidget(badge);
     bh->addLayout(bt, 1);
-    QLabel *ssl = new QLabel("🔒  Connexion sécurisée SSL / TLS");
+    QLabel *ssl = new QLabel("🔒  Chiffrement selon le fournisseur");
     ssl->setStyleSheet("color:white;background:rgba(255,255,255,0.18);border-radius:12px;padding:5px 12px;"
                        "font-size:11px;font-weight:bold;");
     bh->addWidget(ssl);
@@ -4777,10 +4928,10 @@ void smart::afficherParametresEmail()
     // ----- corps : formulaire (gauche) + aide / apercu (droite) -----
     QWidget *corps = new QWidget;
     QHBoxLayout *ch = new QHBoxLayout(corps);
-    ch->setContentsMargins(24, 18, 24, 12);
-    ch->setSpacing(20);
+    ch->setContentsMargins(22, 16, 22, 14);
+    ch->setSpacing(14);
 
-    const QString styleCarte = "QFrame#carte{background:white;border:1px solid #e6e0e0;border-radius:14px;}"
+    const QString styleCarte = "QFrame#carte{background:#ffffff;border:1px solid #dfe5ee;border-radius:15px;}"
                                "QLabel{border:none;background:transparent;}";
 
     QFrame *formCarte = new QFrame;
@@ -4788,18 +4939,14 @@ void smart::afficherParametresEmail()
     formCarte->setStyleSheet(styleCarte);
     ombre(formCarte);
     QVBoxLayout *fv = new QVBoxLayout(formCarte);
-    fv->setContentsMargins(20, 16, 20, 16);
-    fv->setSpacing(8);
+    fv->setContentsMargins(20, 18, 20, 18);
+    fv->setSpacing(12);
 
     QLabel *t1 = new QLabel("CONFIGURATION");
     t1->setStyleSheet("color:#981a27;font-size:11px;font-weight:bold;letter-spacing:2px;");
     fv->addWidget(t1);
 
-    // champs
-    QLineEdit *serveur = new QLineEdit(c.serveur);
-    QSpinBox *port = new QSpinBox;
-    port->setRange(1, 65535);
-    port->setValue(c.port);
+    // Hôte, port et chiffrement restent des valeurs internes, sans widgets manuels.
     QLineEdit *expediteur = new QLineEdit(c.expediteur);
     expediteur->setPlaceholderText("exemple@gmail.com");
     QLineEdit *mdp = new QLineEdit(c.mdp);
@@ -4809,6 +4956,7 @@ void smart::afficherParametresEmail()
     dest->setPlaceholderText("chef.caserne@exemple.com");
     QCheckBox *chkAuto = new QCheckBox("Envoyer automatiquement les alertes par email");
     chkAuto->setChecked(c.automatique);
+    chkAuto->setMinimumHeight(22);
 
     auto etiquette = [](const QString &t) {
         QLabel *l = new QLabel(t);
@@ -4821,63 +4969,29 @@ void smart::afficherParametresEmail()
         l->setAlignment(Qt::AlignCenter);
         return l;
     };
-    QLabel *etSrv = pastilleEtat();
     QLabel *etExp = pastilleEtat();
     QLabel *etMdp = pastilleEtat();
     QLabel *etDest = pastilleEtat();
 
-    // fournisseurs (remplissent serveur + port)
-    fv->addWidget(etiquette("Fournisseur"));
-    QHBoxLayout *chips = new QHBoxLayout;
-    chips->setSpacing(8);
-    struct Prefixe { QString nom; QString hote; int port; };
-    const QList<Prefixe> fournisseurs = {
-        {"Gmail", "smtp.gmail.com", 465},
-        {"Outlook", "smtp.office365.com", 587},
-        {"Yahoo", "smtp.mail.yahoo.com", 465}
-    };
-    for (const Prefixe &f : fournisseurs) {
-        QPushButton *b = new QPushButton(f.nom);
-        b->setCursor(Qt::PointingHandCursor);
-        b->setStyleSheet("QPushButton{background:white;color:#a61725;border:1px solid #e0b5b9;border-radius:13px;"
-                         "padding:5px 16px;font-size:12px;font-weight:bold;}"
-                         "QPushButton:hover{background:#c40000;color:white;border:1px solid #c40000;}");
-        connect(b, &QPushButton::clicked, dlg, [serveur, port, f]() {
-            serveur->setText(f.hote);
-            port->setValue(f.port);
-        });
-        chips->addWidget(b);
-    }
-    chips->addStretch();
-    fv->addLayout(chips);
-
-    QHBoxLayout *ligneSrv = new QHBoxLayout;
-    ligneSrv->setSpacing(10);
-    QVBoxLayout *cSrv = new QVBoxLayout;
-    cSrv->setSpacing(3);
-    cSrv->addWidget(etiquette("Serveur SMTP"));
-    QHBoxLayout *rSrv = new QHBoxLayout;
-    rSrv->setSpacing(6);
-    rSrv->addWidget(serveur, 1);
-    rSrv->addWidget(etSrv);
-    cSrv->addLayout(rSrv);
-    QVBoxLayout *cPort = new QVBoxLayout;
-    cPort->setSpacing(3);
-    cPort->addWidget(etiquette("Port"));
-    cPort->addWidget(port);
-    port->setFixedWidth(96);
-    ligneSrv->addLayout(cSrv, 1);
-    ligneSrv->addLayout(cPort);
-    fv->addLayout(ligneSrv);
-
+    // Le domaine de l'expéditeur reste détecté automatiquement; aucun badge séparé.
     auto ligneChamp = [&](const QString &lib, QLineEdit *champ, QLabel *etat, QWidget *extra = nullptr) {
-        fv->addWidget(etiquette(lib));
+        QWidget *groupe = new QWidget(formCarte);
+        // Les groupes expansibles se partageaient la hauteur libre et créaient
+        // de grands espaces entre les champs.
+        groupe->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Maximum);
+        QVBoxLayout *vertical = new QVBoxLayout(groupe);
+        vertical->setContentsMargins(0, 0, 0, 0);
+        vertical->setSpacing(6);
+        vertical->addWidget(etiquette(lib));
         QHBoxLayout *r = new QHBoxLayout;
+        r->setContentsMargins(0, 0, 0, 0);
         r->setSpacing(6);
         r->addWidget(champ, 1);
         if (extra) r->addWidget(extra);
         r->addWidget(etat);
-        fv->addLayout(r);
+        vertical->addLayout(r);
+        fv->addWidget(groupe);
+        return vertical;
     };
     ligneChamp("Email expéditeur", expediteur, etExp);
 
@@ -4885,20 +4999,22 @@ void smart::afficherParametresEmail()
     oeil->setCheckable(true);
     oeil->setCursor(Qt::PointingHandCursor);
     oeil->setToolTip("Afficher / masquer le mot de passe");
-    oeil->setFixedSize(36, 36);
-    oeil->setStyleSheet("QPushButton{background:#fbfbfc;border:2px solid #dfe2e7;border-radius:10px;font-size:14px;}"
-                        "QPushButton:hover{background:#fff1f2;}"
-                        "QPushButton:checked{background:#fde4e7;border:2px solid #c94d59;}");
-    connect(oeil, &QPushButton::toggled, dlg, [mdp](bool on) {
+    oeil->setText("Afficher");
+    oeil->setFixedSize(82, 40);
+    oeil->setStyleSheet("QPushButton{background:#fff;border:1px solid #d6dbe3;border-radius:10px;"
+                        "color:#781521;font-size:11px;font-weight:700;padding:0 8px;}"
+                        "QPushButton:hover{background:#fff4f4;border-color:#c94d59;}"
+                        "QPushButton:checked{background:#fde9eb;border:1px solid #c94d59;}");
+    connect(oeil, &QPushButton::toggled, dlg, [mdp, oeil](bool on) {
         mdp->setEchoMode(on ? QLineEdit::Normal : QLineEdit::Password);
+        oeil->setText(on ? "Masquer" : "Afficher");
     });
-    ligneChamp("Mot de passe d'application", mdp, etMdp, oeil);
     QLabel *hintMdp = new QLabel;
     hintMdp->setStyleSheet("color:#ef6c00;font-size:11px;font-weight:bold;");
-    fv->addWidget(hintMdp);
+    QVBoxLayout *groupeMdp = ligneChamp("Mot de passe d'application", mdp, etMdp, oeil);
+    groupeMdp->addWidget(hintMdp);
 
     ligneChamp("Email destinataire (responsable / chef de caserne)", dest, etDest);
-    fv->addSpacing(4);
     fv->addWidget(chkAuto);
 
     // etat global + resultat du test
@@ -4909,13 +5025,43 @@ void smart::afficherParametresEmail()
     RouePatience *roue = new RouePatience;
     QLabel *statut = new QLabel;
     statut->setWordWrap(true);
-    statut->setMinimumHeight(30);
+    statut->hide();
     QHBoxLayout *rs = new QHBoxLayout;
     rs->setSpacing(8);
     rs->addWidget(roue);
     rs->addWidget(statut, 1);
     fv->addLayout(rs);
+
+    // Petit encart fixe en bas de carte : il occupe utilement la hauteur
+    // disponible et maintient les deux colonnes visuellement équilibrées.
     fv->addStretch(1);
+    QFrame *noteAlertes = new QFrame(formCarte);
+    noteAlertes->setObjectName("noteAlertes");
+    noteAlertes->setStyleSheet(
+        "QFrame#noteAlertes{background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #fff6f0,stop:1 #fffafa);"
+        "border:1px solid #f1ded8;border-radius:12px;}"
+        "QLabel{border:none;background:transparent;}");
+    QHBoxLayout *noteLayout = new QHBoxLayout(noteAlertes);
+    noteLayout->setContentsMargins(13, 11, 13, 11);
+    noteLayout->setSpacing(11);
+    QLabel *noteIcone = new QLabel("!");
+    noteIcone->setAlignment(Qt::AlignCenter);
+    noteIcone->setFixedSize(30, 30);
+    noteIcone->setStyleSheet("background:#c40000;color:white;border-radius:15px;font-size:16px;font-weight:bold;");
+    QVBoxLayout *noteTexte = new QVBoxLayout;
+    noteTexte->setSpacing(2);
+    QLabel *noteTitre = new QLabel("Restez informé des équipements");
+    noteTitre->setStyleSheet("color:#76232b;font-size:12px;font-weight:700;");
+    QLabel *noteDescription = new QLabel("Les alertes signalent les stocks bas et les équipements hors service.");
+    noteDescription->setWordWrap(true);
+    noteDescription->setStyleSheet("color:#727b89;font-size:11px;");
+    noteTexte->addWidget(noteTitre);
+    noteTexte->addWidget(noteDescription);
+    noteLayout->addWidget(noteIcone);
+    noteLayout->addLayout(noteTexte, 1);
+    fv->addWidget(noteAlertes);
+
+    formCarte->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
     ch->addWidget(formCarte, 11);
 
     // ----- colonne droite : etapes + apercu -----
@@ -4929,39 +5075,37 @@ void smart::afficherParametresEmail()
     QVBoxLayout *ev = new QVBoxLayout(etapes);
     ev->setContentsMargins(18, 14, 18, 14);
     ev->setSpacing(10);
-    QLabel *t2 = new QLabel("OBTENIR LE MOT DE PASSE D'APPLICATION (GMAIL)");
+    QLabel *t2 = new QLabel("CONFIGURATION DU FOURNISSEUR");
     t2->setStyleSheet("color:#981a27;font-size:11px;font-weight:bold;letter-spacing:1px;");
     ev->addWidget(t2);
-    auto etape = [&](int n, const QString &ti, const QString &su) {
-        QHBoxLayout *r = new QHBoxLayout;
-        r->setSpacing(12);
-        QLabel *num = new QLabel(QString::number(n));
-        num->setFixedSize(28, 28);
-        num->setAlignment(Qt::AlignCenter);
-        num->setStyleSheet("background:#c40000;color:white;border-radius:14px;font-weight:bold;font-size:13px;");
-        QVBoxLayout *tx = new QVBoxLayout;
-        tx->setSpacing(1);
-        QLabel *a = new QLabel(ti);
-        a->setStyleSheet("color:#302934;font-size:12px;font-weight:bold;");
-        QLabel *b = new QLabel(su);
-        b->setStyleSheet("color:#777;font-size:11px;");
-        b->setWordWrap(true);
-        tx->addWidget(a);
-        tx->addWidget(b);
-        r->addWidget(num, 0, Qt::AlignTop);
-        r->addLayout(tx, 1);
-        ev->addLayout(r);
-    };
-    etape(1, "Activer la validation en 2 étapes", "Compte Google > Sécurité > Validation en deux étapes");
-    etape(2, "Créer un mot de passe d'application", "Nom : FireStation. Google affiche un code de 16 caractères");
-    etape(3, "Coller le code dans le champ ci-contre", "Jamais votre vrai mot de passe Gmail");
-    QPushButton *ouvrir = new QPushButton("Ouvrir la page Google");
+    QVector<QLabel *> etapesAide;
+    for (int i = 0; i < 3; ++i) {
+        QHBoxLayout *ligne = new QHBoxLayout;
+        ligne->setContentsMargins(0, 2, 0, 2);
+        ligne->setSpacing(10);
+        QLabel *numero = new QLabel(QString::number(i + 1));
+        numero->setAlignment(Qt::AlignCenter);
+        numero->setFixedSize(25, 25);
+        numero->setStyleSheet("background:#c40000;color:white;border-radius:12px;font-size:11px;font-weight:bold;");
+        QLabel *texte = new QLabel;
+        texte->setWordWrap(true);
+        texte->setStyleSheet("color:#4d5562;font-size:11px;line-height:1.25;");
+        etapesAide.push_back(texte);
+        ligne->addWidget(numero, 0, Qt::AlignTop);
+        ligne->addWidget(texte, 1);
+        ev->addLayout(ligne);
+    }
+    QPushButton *ouvrir = new QPushButton("Ouvrir l'aide du fournisseur");
+    ouvrir->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    ouvrir->setFixedHeight(40);
     ouvrir->setCursor(Qt::PointingHandCursor);
-    ouvrir->setStyleSheet("QPushButton{background:white;color:#a61725;border:2px solid #c94d59;border-radius:10px;"
-                          "padding:7px 14px;font-weight:bold;font-size:12px;}"
-                          "QPushButton:hover{background:#fff1f2;}");
-    connect(ouvrir, &QPushButton::clicked, dlg, []() {
-        QDesktopServices::openUrl(QUrl("https://myaccount.google.com/apppasswords"));
+    ouvrir->setStyleSheet("QPushButton{background:white;color:#a61725;border:1px solid #c94d59;border-radius:10px;"
+                          "padding:8px 14px;font-weight:bold;font-size:12px;}"
+                          "QPushButton:hover{background:#fff1f2;}"
+                          "QPushButton:disabled{color:#9aa0aa;border-color:#d8dce3;background:#f6f7f9;}");
+    connect(ouvrir, &QPushButton::clicked, dlg, [ouvrir]() {
+        const QUrl url(ouvrir->property("urlAide").toString());
+        if (url.isValid() && !url.isEmpty()) QDesktopServices::openUrl(url);
     });
     ev->addWidget(ouvrir);
     droite->addWidget(etapes);
@@ -5008,51 +5152,62 @@ void smart::afficherParametresEmail()
         "<span style='color:#999'>Merci de prendre les mesures nécessaires.</span>");
     corpsMail->setTextFormat(Qt::RichText);
     corpsMail->setWordWrap(true);
-    corpsMail->setStyleSheet("color:#444;font-size:12px;background:#faf5f5;border-radius:10px;padding:10px 12px;");
+    corpsMail->setStyleSheet("color:#3e4652;font-size:12px;background:#f7f8fb;border:1px solid #e8ebf0;"
+                             "border-radius:10px;padding:12px 14px;");
     av->addWidget(corpsMail);
-    av->addStretch(1);
-    droite->addWidget(apercu, 1);
+    droite->addWidget(apercu);
     ch->addLayout(droite, 9);
-    root->addWidget(corps, 1);
+    QScrollArea *scrollCorps = new QScrollArea;
+    scrollCorps->setWidgetResizable(true);
+    scrollCorps->setFrameShape(QFrame::NoFrame);
+    scrollCorps->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scrollCorps->setStyleSheet("QScrollArea{background:transparent;border:none;}"
+                               "QScrollArea>QWidget>QWidget{background:transparent;}");
+    scrollCorps->setWidget(corps);
+    root->addWidget(scrollCorps, 1);
 
     // ----- pied de page -----
     QFrame *foot = new QFrame;
     foot->setStyleSheet("QFrame{background:white;border-top:1px solid #e6e6e6;}");
     QHBoxLayout *fl = new QHBoxLayout(foot);
     fl->setContentsMargins(24, 12, 24, 12);
+    fl->setSpacing(10);
 
     QPushButton *btnTest = new QPushButton("✉  Envoyer un email de test");
-    btnTest->setFixedHeight(38);
+    btnTest->setFixedHeight(40);
     btnTest->setCursor(Qt::PointingHandCursor);
     btnTest->setStyleSheet(
-        "QPushButton{background:#f5a623;color:black;border:none;border-radius:10px;"
-        "padding:6px 18px;font-weight:bold;}"
-        "QPushButton:hover{background:#e0941a;}QPushButton:disabled{background:#ddd;color:#888;}");
+        "QPushButton{background:#f5a623;color:#171717;border:none;border-radius:10px;"
+        "padding:7px 18px;font-weight:700;}"
+        "QPushButton:hover{background:#e89916;}QPushButton:pressed{background:#cf7e0d;}"
+        "QPushButton:disabled{background:#e2e4e8;color:#949aa4;}");
     fl->addWidget(btnTest);
     fl->addStretch();
 
     QPushButton *btnAnnuler = new QPushButton("Annuler");
-    btnAnnuler->setFixedHeight(38);
+    btnAnnuler->setFixedHeight(40);
     btnAnnuler->setCursor(Qt::PointingHandCursor);
     btnAnnuler->setStyleSheet(
-        "QPushButton{background:#eee;color:#333;border:none;border-radius:10px;"
-        "padding:6px 20px;font-weight:bold;}QPushButton:hover{background:#ddd;}");
+        "QPushButton{background:#eef0f3;color:#343a44;border:1px solid #e1e4e9;border-radius:10px;"
+        "padding:7px 20px;font-weight:700;}QPushButton:hover{background:#e3e6eb;}"
+        "QPushButton:disabled{background:#f2f3f5;color:#a2a7b0;}");
     QPushButton *btnSave = new QPushButton("Enregistrer");
-    btnSave->setFixedHeight(38);
+    btnSave->setFixedHeight(40);
     btnSave->setMinimumWidth(130);
     btnSave->setCursor(Qt::PointingHandCursor);
     btnSave->setStyleSheet(
         "QPushButton{background:#c40000;color:white;border:none;border-radius:10px;"
-        "padding:6px 20px;font-weight:bold;}QPushButton:hover{background:#8f0000;}");
+        "padding:7px 20px;font-weight:700;}QPushButton:hover{background:#a90000;}"
+        "QPushButton:pressed{background:#850000;}QPushButton:disabled{background:#e2e4e8;color:#949aa4;}");
     fl->addWidget(btnAnnuler);
     fl->addWidget(btnSave);
     root->addWidget(foot);
 
     // ----- logique -----
-    auto lireConfig = [=]() {
+    auto lireConfig = [=, &serveurAutomatique, &portAutomatique]() {
         ConfigEmail x;
-        x.serveur = serveur->text().trimmed();
-        x.port = port->value();
+        x.serveur = serveurAutomatique.trimmed();
+        x.port = portAutomatique;
         x.expediteur = expediteur->text().trimmed();
         x.mdp = mdp->text();
         x.destinataire = dest->text().trimmed();
@@ -5061,8 +5216,48 @@ void smart::afficherParametresEmail()
     };
 
     auto emailValide = [](const QString &s) {
-        static const QRegularExpression re("^[\\w.+-]+@[\\w-]+(\\.[\\w-]+)+$");
-        return re.match(s.trimmed()).hasMatch();
+        return adresseEmailValide(s);
+    };
+    bool expediteurModifie = false;
+    auto majDetectionFournisseur = [=, &expediteurModifie, &serveurAutomatique, &portAutomatique]() {
+        const QString adresse = expediteur->text().trimmed();
+        if (!emailValide(adresse)) {
+            ssl->setText("🔒  En attente d'une adresse complète");
+            t2->setText("CONFIGURATION DU FOURNISSEUR");
+            etapesAide[0]->setText("Saisissez une adresse email complète pour afficher les instructions adaptées.");
+            etapesAide[1]->clear();
+            etapesAide[2]->clear();
+            ouvrir->setProperty("urlAide", QString());
+            ouvrir->setEnabled(false);
+            return;
+        }
+
+        ProfilSmtp profil;
+        if (detecterProfilSmtp(adresse, profil)) {
+            t2->setText("AIDE — " + profil.fournisseur.toUpper());
+            for (int i = 0; i < etapesAide.size(); ++i)
+                etapesAide[i]->setText(i < profil.etapes.size() ? profil.etapes[i] : QString());
+            ouvrir->setProperty("urlAide", profil.urlAide);
+            ouvrir->setText("Ouvrir l'aide " + profil.fournisseur);
+            ouvrir->setEnabled(true);
+            ssl->setText("🔒  " + profil.securite + " • port " + QString::number(profil.port));
+            serveurAutomatique = profil.serveur;
+            portAutomatique = profil.port;
+            return;
+        }
+
+        if (expediteurModifie) {
+            serveurAutomatique.clear();
+            portAutomatique = 587;
+        }
+        t2->setText("AIDE — DOMAINE PERSONNALISÉ");
+        etapesAide[0]->setText("Aucun profil intégré ne correspond à ce domaine.");
+        etapesAide[1]->setText("Demandez à l'administrateur quel fournisseur héberge la boîte.");
+        etapesAide[2]->setText("Cette fenêtre n'expose pas de réglages SMTP manuels.");
+        ouvrir->setProperty("urlAide", QString());
+        ouvrir->setText("Aide indisponible pour ce domaine");
+        ouvrir->setEnabled(false);
+        ssl->setText("🔒  Fournisseur non reconnu");
     };
     auto pastiller = [](QLabel *l, bool ok, bool vide) {
         if (vide) {
@@ -5080,32 +5275,48 @@ void smart::afficherParametresEmail()
         const QString coul[] = {"#1565c0", "#1e7a3c", "#c62828"};
         const QString fond[] = {"#e6f0fb", "#e3f5ea", "#fde4e7"};
         statut->setText(texte);
+        statut->show();
         statut->setStyleSheet(QString("color:%1;background:%2;border-radius:10px;padding:8px 12px;"
                                       "font-size:12px;font-weight:bold;").arg(coul[genre], fond[genre]));
     };
+    auto mettreEtatChamp = [](QLineEdit *champ, const QString &etat) {
+        if (champ->property("validationState").toString() == etat) return;
+        champ->setProperty("validationState", etat);
+        champ->style()->unpolish(champ);
+        champ->style()->polish(champ);
+        champ->update();
+    };
 
-    auto maj = [=]() {
-        const bool srvOk = !serveur->text().trimmed().isEmpty();
+    bool testEnCours = false;
+    auto maj = [=, &testEnCours, &serveurAutomatique]() {
+        const bool srvOk = !serveurAutomatique.trimmed().isEmpty();
         const bool expOk = emailValide(expediteur->text());
         QString code = mdp->text();
         code.remove(' ');
         const bool mdpOk = !code.isEmpty();
         const bool destOk = emailValide(dest->text());
 
-        pastiller(etSrv, srvOk, serveur->text().isEmpty());
+        mettreEtatChamp(expediteur, expediteur->text().trimmed().isEmpty() ? QString() : (expOk ? "valid" : "error"));
+        mettreEtatChamp(dest, dest->text().trimmed().isEmpty() ? QString() : (destOk ? "valid" : "error"));
+
         pastiller(etExp, expOk, expediteur->text().isEmpty());
         pastiller(etMdp, mdpOk, mdp->text().isEmpty());
         pastiller(etDest, destOk, dest->text().isEmpty());
 
-        if (serveur->text().contains("gmail", Qt::CaseInsensitive) && mdpOk && code.size() != 16)
+        ProfilSmtp profilCourant;
+        const bool fournisseurOk = detecterProfilSmtp(expediteur->text(), profilCourant);
+        const bool motDePasseOk = mdpOk && !(fournisseurOk && profilCourant.fournisseur == "Gmail" && code.size() != 16);
+        if (fournisseurOk && profilCourant.fournisseur == "Gmail" && mdpOk && code.size() != 16)
             hintMdp->setText(QString("⚠  Un mot de passe d'application Gmail contient 16 caractères (%1 / 16)").arg(code.size()));
         else
             hintMdp->setText(QString());
+        hintMdp->setVisible(!hintMdp->text().isEmpty());
+        mettreEtatChamp(mdp, mdp->text().isEmpty() ? QString() : (motDePasseOk ? "valid" : "error"));
 
         int erreurs = 0;
         if (!srvOk) ++erreurs;
-        if (!expOk) ++erreurs;
-        if (!mdpOk) ++erreurs;
+        if (!expOk || !fournisseurOk) ++erreurs;
+        if (!motDePasseOk) ++erreurs;
         if (!destOk) ++erreurs;
         if (erreurs == 0) {
             pilule->setText("✓  Configuration complète : prête pour l'envoi");
@@ -5119,30 +5330,39 @@ void smart::afficherParametresEmail()
 
         prevDe->setText("Smart Fire Station <" + (expOk ? expediteur->text().trimmed() : QString("expéditeur")) + ">");
         prevA->setText("À : " + (destOk ? dest->text().trimmed() : QString("destinataire")));
+        const bool pret = srvOk && expOk && fournisseurOk && motDePasseOk && destOk;
+        btnTest->setEnabled(pret && !testEnCours);
+        btnSave->setEnabled(pret);
     };
-    connect(serveur, &QLineEdit::textChanged, dlg, maj);
-    connect(expediteur, &QLineEdit::textChanged, dlg, maj);
+    connect(expediteur, &QLineEdit::textChanged, dlg, [=, &expediteurModifie]() {
+        expediteurModifie = true;
+        majDetectionFournisseur();
+        maj();
+    });
     connect(mdp, &QLineEdit::textChanged, dlg, maj);
     connect(dest, &QLineEdit::textChanged, dlg, maj);
+    majDetectionFournisseur();
     maj();
 
-    connect(btnTest, &QPushButton::clicked, dlg, [=]() {
+    connect(btnTest, &QPushButton::clicked, dlg, [=, &testEnCours]() {
         ConfigEmail x = lireConfig();
         if (!configEmailComplete(x)) {
             afficherStatut(2, "⚠  Remplissez tous les champs avec des adresses email valides (avec @).");
             return;
         }
         afficherStatut(0, "Envoi de l'email de test en cours…");
+        testEnCours = true;
         roue->demarrer();
-        btnTest->setEnabled(false);
+        maj();
         envoyerAsync(dlg, x, "[Smart Fire Station] Email de test",
                      "Bonjour,\n\nCeci est un email de test envoyé par Smart Fire Station.\n"
                      "Si vous le recevez, l'envoi des alertes par email fonctionne.\n\n"
                      "— Smart Fire Station",
                      htmlEmailTest(),
-                     [=](bool ok, const QString &err) {
+                     [=, &testEnCours](bool ok, const QString &err) {
+                         testEnCours = false;
                          roue->arreter();
-                         btnTest->setEnabled(true);
+                         maj();
                          if (ok)
                              afficherStatut(1, "✓  Email accepté par le serveur pour " + x.destinataire + ".\n"
                                                "Réponse du serveur : " + err + "\n"
@@ -5153,7 +5373,12 @@ void smart::afficherParametresEmail()
     });
 
     connect(btnSave, &QPushButton::clicked, dlg, [=]() {
-        sauverConfigEmail(lireConfig());
+        const ConfigEmail x = lireConfig();
+        if (!configEmailComplete(x) || !emailValide(x.expediteur) || !emailValide(x.destinataire)) {
+            afficherStatut(2, "Complétez les adresses email et le serveur SMTP avant l'enregistrement.");
+            return;
+        }
+        sauverConfigEmail(x);
         dlg->accept();
         toast(this, "✓  Paramètres email enregistrés");
     });

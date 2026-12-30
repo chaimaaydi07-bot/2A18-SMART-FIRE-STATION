@@ -786,6 +786,10 @@ QWidget *FireStation::creerSidebar()
                     pageVehicules = new vehicules;
                     pageVehicules->setWindowFlags(Qt::Widget);
                     pages->addWidget(pageVehicules);
+                    connect(pages, &QStackedWidget::currentChanged, pageVehicules, [this] {
+                        if (pages->currentWidget() != pageVehicules)
+                            pageVehicules->fermerSaisieArduino();
+                    });
                 }
                 pageVehicules->setUtilisateur(m_nomConnecte, m_roleConnecte);
                 changerPageEnFondu(pages, [this] { pages->setCurrentWidget(pageVehicules); });
