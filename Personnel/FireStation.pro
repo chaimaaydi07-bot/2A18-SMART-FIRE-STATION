@@ -7,10 +7,16 @@ TARGET = FireStation
 INCLUDEPATH += ../Incidents ../Equipements ../Vehicules ../Formations
 
 # Dossier des sources : sert à trouver sms_config.ini (compte SMS, non poussé sur GitHub)
-DEFINES += DOSSIER_SOURCES=\\\"$$PWD\\\"
+DEFINES += DOSSIER_SOURCES=\\\"$$shell_quote($$PWD)\\\"
 
 SOURCES += \
     ../Equipements/equipement_extra.cpp \
+    ../Vehicules/vehicules_statistiques.cpp \
+    ../Vehicules/vehicules_arduino.cpp \
+    ../Vehicules/vehicules_carte.cpp \
+    ../Vehicules/vehicules_formulaire.cpp \
+    ../Vehicules/vehicules_tableau.cpp \
+    ../Vehicules/vehicules_maintenance.cpp \
     ../Vehicules/vehicules_view.cpp \
     connection.cpp \
     main.cpp \
@@ -55,4 +61,7 @@ RESOURCES += ../Formations/formations_resources.qrc
 QT += serialport
 SOURCES += ../Incidents/arduino.cpp
 HEADERS += ../Incidents/arduino.h
+HEADERS += ../Incidents/incident_arduino_dispatch.h
 SOURCES += passage.cpp
+SOURCES += ../Vehicules/fichegardepdf.cpp
+HEADERS += ../Vehicules/fichegardepdf.h

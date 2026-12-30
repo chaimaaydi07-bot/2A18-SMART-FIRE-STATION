@@ -3,10 +3,9 @@
 #include "vehicules_utils.h"
 #include "vehiculerepository.h"
 #include <QComboBox>
-#include <QDateEdit>
+#include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
-#include <QSpinBox>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 
@@ -16,7 +15,7 @@ using namespace VehiculesDetail;
 //  MÉTIER INNOVANT : maintenance prédictive
 //  Score de santé d'un véhicule (0 - 100 %), calculé automatiquement :
 //   - part du cycle de maintenance déjà écoulée (dernière -> prochaine)
-//   - âge de du véhicule
+//   - âge du véhicule
 //   - état (en maintenance / hors service)
 // =====================================================================
 int VehiculesDetail::scoreSante(const QString &etat, const QDate &achat, const QDate &derniere, const QDate &prochaine)
@@ -80,10 +79,8 @@ QString VehiculesDetail::recommandation(int score, const QDate &pm, QDate &sugge
 bool VehiculesDetail::ligneVehiculeComplete(QTableWidget *tableauVehicules, int row)
 {
     if (!tableauVehicules || row < 0 || row >= tableauVehicules->rowCount()) return false;
-    const int cols[] = {ColId, ColMatricule, ColType, ColCarburant, ColSeuilCarburant, ColEtat, ColLocalisation, ColDateAchat, ColDernierEntretien, ColProchainEntretien, ColMarque, ColModele, ColRemarques, ColSante, ColIcone};
-    for (int col : cols)
-        if (!tableauVehicules->item(row, col))
-            return false;
+    for (int col = 0; col < NombreColonnes; ++col)
+        if (col != ColActions && !tableauVehicules->item(row, col)) return false;
     return true;
 }
 
@@ -96,33 +93,8 @@ int VehiculesDetail::trouverLigneParId(QTableWidget *tableauVehicules, const QSt
     return -1;
 }
 
-bool vehicules::ajouter() {
-    return sauvegarder(false);
-}
-
-bool vehicules::modifier() {
-    return sauvegarder(true);
-}
-
-bool vehicules::sauvegarder(bool modification) {
-
-    int ligne = tableauVehicules->currentRow();
-    if (modification && ligne < 0) {
-        return false;
-    }
-
-    bool kilometrageValide = false;
-    champKilometrage->text().toLongLong(&kilometrageValide);
-    if (!kilometrageValide) {
-        QMessageBox::critical(this, "Enregistrement impossible","Saisissez un kilométrage entier positif ou nul.");
-        return false;
-    }
-
-    VehiculeRecord vehicule = lireFormulaire();
-    if (modification) {
-        vehicule.id = tableauVehicules->item(ligne, ColId)->text();
-    }
-
+bool vehicules::sauvegarder(VehiculeRecord &vehicule, bool modification)
+{
     QString erreur;
     if (!VehiculeRepository::enregistrer(vehicule, modification, erreur)) {
         QMessageBox::critical(this, "Enregistrement impossible", erreur);
@@ -133,30 +105,27 @@ bool vehicules::sauvegarder(bool modification) {
         selectionnerVehicule(vehicule.id);
     }
 
-    QString message = "Véhicule ajouté dans la base de données";
-    if (modification) {
-        message = "Véhicule modifié dans la base de données";
-    }
-
-    toast(this, message);
+    toast(this, modification ? "Véhicule modifié dans la base de données"
+                             : "Véhicule ajouté dans la base de données");
     return true;
 }
 
-bool vehicules::supprimerVehicule(const QString &id) {
+void vehicules::supprimerVehicule(const QString &id)
+{
     QString erreur;
     if (!VehiculeRepository::supprimer(id, erreur)) {
         QMessageBox::critical(this, "Suppression impossible", erreur);
-        return false;
+        return;
     }
-
     chargerDepuisBase();
     toast(this, "Véhicule supprimé de la base de données", "#c62828");
-    return true;
 }
 
+void vehicules::setUtilisateur(const QString &, const QString &)
+{
+    chargerDepuisBase();
+}
 
-
-// 1. Lire Oracle, puis reconstruire les lignes du tableau.
 bool vehicules::chargerDepuisBase()
 {
     QVector<VehiculeRecord> vehicules;
@@ -183,66 +152,25 @@ bool vehicules::chargerDepuisBase()
     }
 
     tableauVehicules->setSortingEnabled(triActif);
-    colorierLignes();
     rechercher();
     selectionnerVehicule(idSelectionne);
     majLocalisationsCarte();
     return true;
 }
 
-// 2. Rassembler les champs dans une seule variable representant le vehicule.
-VehiculeRecord vehicules::lireFormulaire() const
-{
-    VehiculeRecord vehicule;
-    vehicule.matricule = champMatricule->text().trimmed();
-    if (type->currentIndex() > 0) {
-        vehicule.type = type->currentText();
-    }
-    vehicule.marque = marque->text();
-    vehicule.modele = modele->text();
-    vehicule.carburant = champCarburant->value();
-    vehicule.seuil = seuil->value();
-    vehicule.etat = etat->currentText();
-    vehicule.localisation = localisation->text();
-    vehicule.remarques = remarques->text();
-    vehicule.kilometrage = champKilometrage->text().toLongLong();
-    vehicule.disponibilite = disponibilite->currentText();
-
-    // Le calendrier affiche cette date speciale lorsqu'une date est absente.
-    const QDate dateVide(1900, 1, 1);
-    if (dateAchat->date() > dateVide) {
-        vehicule.achat = dateAchat->date();
-    }
-    if (dateDernierEntretien->date() > dateVide) {
-        vehicule.entretien = dateDernierEntretien->date();
-    }
-    if (dateProchainEntretien->date() > dateVide) {
-        vehicule.prochainEntretien = dateProchainEntretien->date();
-    }
-    return vehicule;
-}
-
-// 3. Enregistrer dans Oracle. Ne rafraichir la vue qu'apres la reussite.
-
-
-
 void vehicules::selectionnerVehicule(const QString &id)
 {
     int ligne = trouverLigneParId(tableauVehicules, id);
     if (ligne >= 0) {
-        tableauVehicules->setCurrentCell(ligne, ColId);
+        tableauVehicules->setCurrentCell(ligne, ColMatricule);
     }
 }
 
-// 4. Rechercher masque les lignes sans modifier les donnees dans Oracle.
 void vehicules::rechercher()
 {
-    QString texte = champRecherche->text();
-    QString typeRecherche;
-    if (filtreType->currentIndex() > 0) {
-        typeRecherche = filtreType->currentText();
-    }
-
+    const QString texte = champRecherche->text();
+    const QString typeRecherche = filtreType->currentIndex() > 0 ? filtreType->currentText() : QString();
+    bool resultat = false;
     for (int ligne = 0; ligne < tableauVehicules->rowCount(); ligne++) {
         bool texteTrouve = false;
         for (int colonne = 0; colonne < tableauVehicules->columnCount(); colonne++) {
@@ -257,27 +185,18 @@ void vehicules::rechercher()
         bool typeCorrespond = typeRecherche.isEmpty() || typeVehicule == typeRecherche;
         bool afficherLigne = texteTrouve && typeCorrespond;
         tableauVehicules->setRowHidden(ligne, !afficherLigne);
+        if (afficherLigne) resultat = true;
     }
-    majEtatVide(tableauVehicules);
+    messageVide->setText(tableauVehicules->rowCount() == 0
+        ? "📭\nAucun véhicule\nAjoutez-en un avec le formulaire"
+        : "🔍\nAucun résultat\nEssayez une autre recherche");
+    messageVide->setVisible(!resultat);
 }
 
 void vehicules::trier()
 {
-    int colonne;
-    switch (choixTri->currentIndex()) {
-    case 0: colonne = ColMatricule; break;
-    case 1: colonne = ColEtat; break;
-    case 2: colonne = ColProchainEntretien; break;
-    case 3: colonne = ColCarburant; break;
-    default: return;
-    }
-
+    if (choixTri->currentIndex() < 0) return;
+    const int colonne = choixTri->currentData().toInt();
     tableauVehicules->sortItems(colonne, Qt::AscendingOrder);
-    colorierLignes();
     rechercher();
-}
-
-bool vehicules::planifierMaintenances(const QVector<QPair<QString, QDate>> &dates, QString &erreur)
-{
-    return VehiculeRepository::planifier(dates, erreur);
 }

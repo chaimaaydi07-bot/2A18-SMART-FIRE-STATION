@@ -176,17 +176,27 @@ bool Incident::executer(const QString &sql,
 }
 
 
-// Même contrôle pour toute écriture, y compris hors du formulaire.
-static bool validerSaisieIncident(const Incident &incident, QString &erreur)
+QString Incident::motifAdresse()
 {
-    const QString adresse = incident.getAddress().trimmed();
+    return QStringLiteral("[\\p{L}\\p{M}\\p{N} ,.'’/()-]*");
+}
+
+bool Incident::adresseValide(const QString &saisie)
+{
+    static const QRegularExpression motif(QRegularExpression::anchoredPattern(motifAdresse()));
+    const QString adresse = saisie.trimmed();
     int lettres = 0;
     for (const QChar caractere : adresse) {
         if (caractere.isLetter()) ++lettres;
     }
-    if (!QRegularExpression(QStringLiteral("^[\\p{L} ]+$")).match(adresse).hasMatch()
-        || lettres < 3 || adresse.toUtf8().size() > 150) {
-        erreur = "Adresse invalide : au moins 3 lettres, uniquement des lettres et des espaces.";
+    return lettres >= 3 && adresse.toUtf8().size() <= 150 && motif.match(adresse).hasMatch();
+}
+
+// Même contrôle pour toute écriture, y compris hors du formulaire.
+static bool validerSaisieIncident(const Incident &incident, QString &erreur)
+{
+    if (!Incident::adresseValide(incident.getAddress())) {
+        erreur = "Adresse invalide : au moins 3 lettres et 150 octets maximum.";
         return false;
     }
     if (!QRegularExpression("^INC-[0-9]{4}-[0-9]{3}$")

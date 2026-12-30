@@ -23,6 +23,7 @@
 
 #include "incidents.h"
 #include "incident.h"
+#include "incident_arduino_dispatch.h"
 
 namespace incidents {
 
@@ -693,6 +694,7 @@ private:
     QComboBox *gravityInput = nullptr;
     QDateTimeEdit *dateInput = nullptr;
     QSpinBox *victimsInput = nullptr;
+    QSpinBox *dispatchCountInput = nullptr;
     QLineEdit *addressInput = nullptr;
     QLineEdit *codeInput = nullptr;
     QLabel *addressError = nullptr;
@@ -703,6 +705,7 @@ private:
     enum class SourceAlerte { Aucune, Arduino };
     SourceAlerte sourceAlerte = SourceAlerte::Aucune;
     Arduino arduino;
+    IncidentArduinoDispatch dispatchArduino{arduino};
 
     QLineEdit *searchInput = nullptr;
     QComboBox *gravityFilter = nullptr;
@@ -926,6 +929,10 @@ private:
         victimsInput = new QSpinBox;
         victimsInput->setRange(0, 9999);
 
+        dispatchCountInput = new QSpinBox;
+        dispatchCountInput->setRange(0, 9999);
+        dispatchCountInput->setSpecialValueText("À saisir");
+
         addressInput = new QLineEdit;
         codeInput = new QLineEdit;
         codeInput->setMaxLength(20);
@@ -933,7 +940,7 @@ private:
         codeInput->setValidator(new QRegularExpressionValidator(
             QRegularExpression("INC-[0-9]{4}-[0-9]{3}"), codeInput));
         addressInput->setValidator(new QRegularExpressionValidator(
-            QRegularExpression(QStringLiteral("[\\p{L} ]*")), addressInput));
+            QRegularExpression(Incident::motifAdresse()), addressInput));
         addressError = new QLabel;
         codeError = new QLabel;
         for (QLabel *label : {addressError, codeError}) {
@@ -948,7 +955,7 @@ private:
             codeError->hide();
         });
         connect(addressInput, &QLineEdit::inputRejected, this, [this] {
-            addressError->setText("L'adresse accepte uniquement des lettres et des espaces.");
+            addressError->setText("Utilisez des lettres, des chiffres et une ponctuation d’adresse usuelle.");
             addressError->show();
         });
         connect(codeInput, &QLineEdit::inputRejected, this, [this] {
@@ -957,7 +964,7 @@ private:
         });
         addressInput->setMaxLength(150);
         addressInput->setPlaceholderText(
-            "Ex. Tunis Centre ville"
+            "Ex. Tunis, Centre-ville"
             );
 
         descriptionInput = new QTextEdit;
@@ -1014,8 +1021,8 @@ private:
         form->addLayout(grid);
         auto *codeField = createField("Code unique (obligatoire)", codeInput);
         codeField->addWidget(codeError);
-        grid->addLayout(codeField, 5, 0, 1, 2);
-        form->addStretch();
+        grid->addLayout(codeField, 5, 0);
+        grid->addLayout(createField("Agents à envoyer", dispatchCountInput), 5, 1);
 
         auto *formButtons = new QGridLayout;
 
@@ -1054,13 +1061,18 @@ private:
         formButtons->addWidget(archiveButton, 1, 0);
         formButtons->addWidget(deleteButton, 1, 1);
 
-        form->addLayout(formButtons);
-
         auto *serialButton = createButton("Connecter Arduino");
         arduinoTestStatus = new QLabel("Arduino : non connecté", formCard);
         arduinoTestStatus->setWordWrap(true);
         form->addWidget(serialButton);
         form->addWidget(arduinoTestStatus);
+        auto *lcdStatus = new QLabel(formCard);
+        lcdStatus->setWordWrap(true);
+        lcdStatus->hide();
+        form->addWidget(lcdStatus);
+        dispatchArduino.afficherDans(lcdStatus);
+        form->addStretch();
+        form->addLayout(formButtons);
         connect(serialButton, &QPushButton::clicked, this, [this, serialButton] {
             if (arduino.getserial()->isOpen())
                 fermerPortArduino(serialButton);
@@ -1072,7 +1084,8 @@ private:
         });
         connect(arduino.getserial(), &QSerialPort::errorOccurred, this,
                 [this, serialButton](QSerialPort::SerialPortError erreur) {
-            if (erreur != QSerialPort::ResourceError || !arduino.getserial()->isOpen())
+            if ((erreur != QSerialPort::ResourceError && erreur != QSerialPort::WriteError)
+                || !arduino.getserial()->isOpen())
                 return;
             const QString detail = arduino.getserial()->errorString();
             fermerPortArduino(serialButton);
@@ -1341,6 +1354,7 @@ private:
             );
 
         victimsInput->setValue(0);
+        dispatchCountInput->setValue(0);
         addressInput->clear();
         codeInput->clear();
         descriptionInput->clear();
@@ -1358,6 +1372,7 @@ private:
         gravityInput->setCurrentText(incident.getGravity());
         dateInput->setDateTime(incident.getDate());
         victimsInput->setValue(incident.getVictims());
+        dispatchCountInput->setValue(0);
         addressInput->setText(incident.getAddress());
         codeInput->setText(incident.getCode());
 
@@ -1387,14 +1402,9 @@ private:
         codeError->hide();
         const QString adresse = addressInput->text().trimmed();
         const QString code = codeInput->text().trimmed();
-        int letters = 0;
-        for (const QChar character : adresse) {
-            if (character.isLetter()) ++letters;
-        }
         bool valid = true;
-        if (!addressInput->hasAcceptableInput() || letters < 3 ||
-            adresse.toUtf8().size() > 150) {
-            addressError->setText("Saisissez au moins 3 lettres, uniquement des lettres et des espaces (150 octets maximum).");
+        if (!Incident::adresseValide(adresse)) {
+            addressError->setText("Saisissez au moins 3 lettres et 150 octets maximum.");
             addressError->show();
             valid = false;
         }
@@ -1561,11 +1571,13 @@ private:
 
         bouton->setText("Déconnecter Arduino");
         arduinoTestStatus->setText("Arduino connecté sur " + nom + " (9600 bauds).");
+        dispatchArduino.portOuvert();
     }
 
     void fermerPortArduino(QPushButton *bouton)
     {
         arduino.close_arduino();
+        dispatchArduino.portFerme();
         if (sourceAlerte == SourceAlerte::Arduino)
             sourceAlerte = SourceAlerte::Aucune;
         bouton->setText("Connecter Arduino");
@@ -1575,6 +1587,8 @@ private:
     void lireArduino()
     {
         for (const QByteArray &message : arduino.read_from_arduino()) {
+            if (dispatchArduino.traiterReponse(message))
+                continue;
             if (message != "ALERTE_INCIDENT")
                 continue;
             if (sourceAlerte == SourceAlerte::Arduino) {
@@ -1612,6 +1626,14 @@ private:
         if (!validateForm())
             return;
 
+        const int dispatchCount = dispatchCountInput->value();
+        if (arduino.getserial()->isOpen() && sourceAlerte == SourceAlerte::Aucune
+            && dispatchCount == 0) {
+            QMessageBox::information(this, "Agents à envoyer", "Saisissez le nombre d’agents à envoyer.");
+            dispatchCountInput->setFocus();
+            return;
+        }
+
         Incident incident;
 
         // Identifiant de 15 caractères.
@@ -1644,6 +1666,7 @@ private:
                 ? "Oracle : incident enregistré. Confirmation mise en file d’envoi série."
                 : "Oracle : incident enregistré, mais confirmation Arduino indisponible.");
         }
+        dispatchArduino.envoyer(incident.getAddress(), dispatchCount);
         notifyUrgentIncident(incident);
         reloadAfterWrite("L'ajout");
     }

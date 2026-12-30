@@ -5,11 +5,30 @@
 #include <QDate>
 #include <QString>
 #include <QStringList>
+#include <cmath>
+#include <limits>
+class QFrame;
+class QLabel;
 class QWidget;
 class QTableWidget;
 
 namespace VehiculesDetail {
+inline const QStringList typesVehicules = {
+    "Incendie", "Ambulance", "Commandement", "Secours médical", "Intervention technique"
+};
 inline const QString FMT("dd/MM/yyyy");
+
+inline bool coordonneesValides(double latitude, double longitude)
+{
+    return std::isfinite(latitude) && std::isfinite(longitude)
+        && latitude >= 30.0 && latitude <= 37.6 && longitude >= 7.4 && longitude <= 11.7;
+}
+
+inline QString texteCoordonnees(double latitude, double longitude)
+{
+    constexpr int precision = std::numeric_limits<double>::max_digits10;
+    return QString::number(latitude, 'g', precision) + ", " + QString::number(longitude, 'g', precision);
+}
 
 inline bool matriculeValide(const QString &m)
 {
@@ -29,24 +48,11 @@ inline bool matriculeValide(const QString &m)
 // Une seule definition des colonnes pour eviter les nombres comme item(ligne, 5).
 // L'ordre correspond aux titres dans creerListeVehicules().
 enum ColonneVehicule {
-    ColId,
-    ColMatricule,
-    ColType,
-    ColCarburant,
-    ColSeuilCarburant,
-    ColEtat,
-    ColLocalisation,
-    ColDateAchat,
-    ColDernierEntretien,
-    ColProchainEntretien,
-    ColActions,
-    ColMarque,
-    ColModele,
-    ColRemarques,
-    ColSante,
-    ColIcone,
-    ColKilometrage,
-    ColDisponibilite,
+    ColIcone, ColMatricule, ColModele, ColType, ColCarburant, ColEtat,
+    ColDernierEntretien, ColProchainEntretien, ColActions,
+    // Données cachées utilisées par le formulaire et les actions.
+    ColId, ColSeuilCarburant, ColLocalisation, ColDateAchat, ColMarque,
+    ColRemarques, ColKilometrage, ColDisponibilite,
     NombreColonnes
 };
 
@@ -58,7 +64,12 @@ bool ligneVehiculeComplete(QTableWidget *tableauVehicules, int row);
 int trouverLigneParId(QTableWidget *tableauVehicules, const QString &id);
 
 // Presentation : vehicules_view.cpp.
+void ombre(QWidget *w);
+void fondu(QWidget *w);
+QFrame *creerCarte();
+QLabel *creerTitreCarte(const QString &texte);
 void toast(QWidget *parent, const QString &message, const QString &couleur = "#2e7d32");
-void majEtatVide(QTableWidget *tableauVehicules);
+void installerBadges(QTableWidget *table, int colonne);
+void exporterFicheGarde(QWidget *parent);
 }
 #endif
